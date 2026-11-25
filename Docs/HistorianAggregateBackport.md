@@ -62,9 +62,10 @@ The aggregate calculators follow OPC 10000-13 v1.05.07 where its text is clear; 
 point open they keep the 1.5.378 behaviour. No public member of the calculators is removed or
 changed (`AggregateCalculator.SlopedInterpolate(timestamp, earlyBound, lateBound)` still returns
 Bad_TypeMismatch instead of throwing); `AggregateCalculator.QueueAnnotation` and
-`AggregateCalculator.QueueAnnotations` are new, and `IAggregateCalculator` is unchanged. Inside the
-calculators a data conversion error is Bad_AggregateInvalidInputs (Part 13 Table 45), also in the new
-`SlopedInterpolate` overload with `useOriginalType` that they use for bounds, so an interpolated bound
+`AggregateCalculator.QueueAnnotations` are new, and `IAggregateCalculator` is unchanged; the other
+new helpers are private, `private protected` or internal. Inside the
+calculators a data conversion error is Bad_AggregateInvalidInputs (Part 13 Table 45), also in the
+internal `SlopedInterpolate` overload with `useOriginalType` that they use for bounds, so an interpolated bound
 that cannot be converted back to the source type (for example 2^64 for a UInt64) gives
 Bad_AggregateInvalidInputs, not Bad_TypeMismatch.
 Custom calculators, that is classes derived from `AggregateCalculator` or from one of the standard
@@ -74,7 +75,9 @@ value-based and time-based status calculations and the `Compute...` methods) and
 `GetProcessedValue`: the OPC 10000-13 rules and checks below apply to the standard calculators,
 which use them through private members, so a custom calculator does not change its results
 silently. A data conversion error in any calculator gives Bad_AggregateInvalidInputs for the
-interval instead of an exception, and is logged at Debug.
+interval instead of an exception, and is logged at Debug. A standard calculator created without a
+configuration uses the Part 13 defaults (§4.2.1.2: TreatUncertainAsBad True, PercentDataBad and
+PercentDataGood 100, no sloped extrapolation) instead of failing.
 The list below ("Changes a client can see") is the list of behaviour changes. Each item is covered by
 the normative, data-type and server tests in `Tests/Opc.Ua.Server.Tests` (see
 `Tests/Opc.Ua.Server.Tests/Part13/README.md`), and `Part13AnnexATests` checks all 159 Annex A
@@ -104,6 +107,10 @@ Changes a client can see:
   Minimum2 and Maximum2 round an interpolated bound to the raw data type before the extremes are
   selected (Tables 63, 64: "Same as Source"); a raw value is compared and returned as it is, also
   when it has another numeric type or would not survive the conversion (an Int64 near its limit).
+  The source data type of a calculated bound is that of the raw values the bounds are taken from,
+  not of an older value still queued that is Bad or of another type. DurationInStateZero/NonZero
+  take the initial and ending value from the Simple Bounding Values in that type (§5.4.3.22), as
+  StartBound and EndBound return them, so an interpolated bound of an integer 0/1 signal is 0 or 1.
   Minimum, Maximum, their ActualTime variants and Minimum2/Maximum2 return a raw minimum or
   maximum as it is, in its own data type (Tables 58-61, 63, 64), and compare integer raw values
   exactly: a Double cannot hold every Int64 or UInt64 value, so 1.5.378 rounded such a value above

@@ -40,8 +40,10 @@ Uncertain_DataSubNormal.
   covers: a Bad non-numeric sample does not make a series stepped (§3.1.7), sloped extrapolation
   from values with the same timestamp extends the later value (§3.1.8), TimeAverage2/Total2 of a
   Good sample without a value are Bad_NoData, the end point of a DurationInState region is the next
-  value also at sub-millisecond spacing (§5.4.3.2.2), and a live interval closed by Publish has the
-  status of one closed by the next sample on all-Good data.
+  value also at sub-millisecond spacing (§5.4.3.2.2), a live interval closed by Publish has the
+  status of one closed by the next sample on all-Good data, DurationInState takes its initial value
+  from the bound in the raw data type (§5.4.3.22), and a calculator without a configuration uses the
+  Part 13 defaults (§4.2.1.2).
 - `Part13DataTypeTests.cs`: result data types (Table 50): Delta/DeltaBounds keep the raw data type,
   a delta that does not fit it is Bad_AggregateInvalidInputs (Table 45), integer deltas are exact
   (Int64/UInt64 are not rounded through a Double), a Float/Double delta of finite values that
@@ -50,7 +52,8 @@ Uncertain_DataSubNormal.
   interpolation keeps the 1.5.378 TypeInfo.Cast conversion (Mantis 11494, 11499, 11518), and
   Minimum2/Maximum2/Range2 convert only interpolated bounds, not raw values (Int64/UInt64 near the
   limit, mixed numeric types; Tables 63, 64), and a raw minimum or maximum is returned as it is,
-  with integer raw values compared exactly (Tables 58-61, 63, 64).
+  with integer raw values compared exactly (Tables 58-61, 63, 64). The source data type comes from
+  the raw values the bounds are taken from, not from an older Bad value or one of another type.
 - `Part13ValidDataTypeTests.cs`: the valid source data types of Table 50 (§5.4.2.3). Numeric
   aggregates on Boolean, String (also a String holding a number), DateTime or array values give
   Bad_AggregateInvalidInputs (Table 45); DurationInStateZero/NonZero and NumberOfTransitions also

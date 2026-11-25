@@ -307,8 +307,9 @@ namespace Opc.Ua.Server
         /// </summary>
         private DataValue ComputeDurationInStatePart13(TimeSlice slice, bool isNonZero)
         {
-            // get the values in the slice.
-            List<DataValue> values = GetValuesWithSimpleBounds(slice);
+            // get the values in the slice. The Simple Bounding Values give the initial and the ending
+            // value (§5.4.3.22), in the data type of the raw values, as StartBound returns them.
+            List<DataValue> values = GetValuesWithSourceTypeSimpleBounds(slice);
 
             // check for empty slice.
             if (values == null)

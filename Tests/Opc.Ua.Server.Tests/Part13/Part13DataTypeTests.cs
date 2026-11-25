@@ -442,6 +442,55 @@ namespace Opc.Ua.Server.Tests.Part13
             Assert.That(result.StatusCode.AggregateBits & AggregateBits.MultipleValues, Is.EqualTo((AggregateBits)0), aggregateName);
         }
 
+        /// <summary>
+        /// The result data type of DeltaBounds, Minimum2 and Maximum2 is that of the raw values the
+        /// bounds are taken from, not of an older value still queued that is Bad or of another type.
+        /// A Bad Int32 value (with a value) @0 s before a Double series 1.25 @1 s, 2.0 @9 s; interval
+        /// [2 s, 8 s), which holds only the interpolated bounds 1.34375 and 1.90625.
+        /// </summary>
+        [TestCase("DeltaBounds", 0.5625)]
+        [TestCase("Minimum2", 1.34375)]
+        [TestCase("Maximum2", 1.90625)]
+        public void TheSourceTypeComesFromTheBoundsInUseNotFromABadValue(string aggregateName, double expected)
+        {
+            List<DataValue> raw = new List<DataValue> {
+                new DataValue(new Variant(5), StatusCodes.Bad, At(0), At(0)),
+                Typed(1, BuiltInType.Double, 1.25),
+                Typed(9, BuiltInType.Double, 2.0)
+            };
+
+            DataValue result = RunSingle(aggregateName, raw, 2, 8, false, Config(false));
+
+            AssertType(result, BuiltInType.Double, aggregateName);
+            AssertValue(result, expected, aggregateName);
+        }
+
+        /// <summary>
+        /// The same with a Good String value @0 s before the Double series: StartBound and EndBound are
+        /// Doubles (the series is stepped because of the String, so both are 1.25), not Bad_NoData,
+        /// and DeltaBounds is a Double, not a String.
+        /// </summary>
+        [TestCase("StartBound", 1.25)]
+        [TestCase("EndBound", 1.25)]
+        [TestCase("DeltaBounds", 0.5625)]
+        public void TheSourceTypeComesFromTheBoundsInUseNotFromAnOlderValueOfAnotherType(string aggregateName, double expected)
+        {
+            List<DataValue> raw = new List<DataValue> {
+                new DataValue(new Variant("text"), StatusCodes.Good, At(0), At(0)),
+                Typed(1, BuiltInType.Double, 1.25),
+                Typed(9, BuiltInType.Double, 2.0)
+            };
+
+            DataValue result = RunSingle(aggregateName, raw, 2, 8, false, Config(false));
+
+            Assert.That(
+                result.StatusCode.CodeBits,
+                Is.EqualTo(StatusCodes.Good),
+                aggregateName + ": " + AggregateResultComparer.FormatStatus(result.StatusCode));
+            AssertType(result, BuiltInType.Double, aggregateName);
+            AssertValue(result, expected, aggregateName);
+        }
+
         private static List<DataValue> MixedSeries(double value)
         {
             return new List<DataValue> {

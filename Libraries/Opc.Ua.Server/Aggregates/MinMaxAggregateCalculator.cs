@@ -562,8 +562,8 @@ namespace Opc.Ua.Server
             DataValue minimumGoodRaw = null;
             DataValue maximumGoodRaw = null;
             // the source data type: a real raw sample of the slice (bounds may be interpolated -->
-            // Double), else any raw value of the variable (an interval holding only bounds).
-            TypeInfo rawOriginalType = GetSourceDataType(values);
+            // Double), else the raw values the bounds are taken from (an interval holding only bounds).
+            TypeInfo rawOriginalType = GetSourceDataType(values, slice);
 
             // Minimum2/Maximum2/Range2 return the source data type (Table 50; Tables 63, 64: "Same as
             // Source"): a calculated bound (an interpolated Double) is converted to that type before
@@ -1001,14 +1001,18 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
-        /// Returns the numeric scalar data type of the raw values: from a raw (not interpolated)
-        /// sample of the slice, else from any raw value of the variable; null if unknown.
+        /// Returns the numeric scalar data type of the raw values: from a raw (not interpolated),
+        /// non-Bad sample of the slice, else from the raw values the bounds are taken from (from the
+        /// early bound on); null if unknown. A Bad value, or an older value still queued, does not
+        /// decide the type.
         /// </summary>
-        private TypeInfo GetSourceDataType(List<DataValue> values)
+        private static TypeInfo GetSourceDataType(List<DataValue> values, TimeSlice slice)
         {
             foreach (DataValue value in values)
             {
-                if ((value.StatusCode.AggregateBits & AggregateBits.Interpolated) == 0 && value.Value != null)
+                if ((value.StatusCode.AggregateBits & AggregateBits.Interpolated) == 0 &&
+                    value.Value != null &&
+                    StatusCode.IsNotBad(value.StatusCode))
                 {
                     TypeInfo typeInfo = TypeInfo.Construct(value.Value);
                     if (typeInfo != null && typeInfo.ValueRank < 0 && TypeInfo.IsNumericType(typeInfo.BuiltInType))
@@ -1018,11 +1022,16 @@ namespace Opc.Ua.Server
                 }
             }
 
-            TypeInfo rawType = RawDataType;
-
-            if (rawType != null && rawType.ValueRank < 0 && TypeInfo.IsNumericType(rawType.BuiltInType))
+            for (LinkedListNode<DataValue> ii = slice.EarlyBound ?? slice.Begin ?? slice.LateBound; ii != null; ii = ii.Next)
             {
-                return rawType;
+                if (ii.Value.Value != null && StatusCode.IsNotBad(ii.Value.StatusCode))
+                {
+                    TypeInfo typeInfo = TypeInfo.Construct(ii.Value.Value);
+                    if (typeInfo != null && typeInfo.ValueRank < 0 && TypeInfo.IsNumericType(typeInfo.BuiltInType))
+                    {
+                        return typeInfo;
+                    }
+                }
             }
 
             return null;

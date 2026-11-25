@@ -1267,6 +1267,65 @@ namespace Opc.Ua.Server.Tests.Part13
             Assert.That(closedBySample, Is.EqualTo(StatusCodes.Good), "closed by the next sample");
         }
 
+        /// <summary>
+        /// §5.4.3.22, §5.4.3.23: the Simple Bounding Values give the initial value of
+        /// DurationInStateZero/NonZero. They are in the data type of the raw values, as StartBound
+        /// returns them: on an Int32 0/1 signal that slopes from 0 @0 s to 1 @10 s, the bound at
+        /// 4 s is 0 (StartBound), so [4 s, 10 s) is in the zero state. Interval [4 s, 14 s): zero
+        /// 6000 ms, non-zero 4000 ms.
+        /// </summary>
+        [Test]
+        public void DurationInStateTakesTheInitialValueFromTheBoundInTheRawDataType()
+        {
+            List<DataValue> raw = new List<DataValue> {
+                RawInt32(0, 0, StatusCodes.Good),
+                RawInt32(10, 1, StatusCodes.Good),
+                RawInt32(20, 0, StatusCodes.Good)
+            };
+
+            DataValue startBound = RunSingle(ObjectIds.AggregateFunction_StartBound, raw, 4, 14, Config(false));
+            DataValue zero = RunSingle(ObjectIds.AggregateFunction_DurationInStateZero, raw, 4, 14, Config(false));
+            DataValue nonZero = RunSingle(ObjectIds.AggregateFunction_DurationInStateNonZero, raw, 4, 14, Config(false));
+
+            Assert.That(startBound.Value, Is.EqualTo(0), "StartBound, the initial value");
+            AssertValue(zero, 6000, "DurationInStateZero");
+            AssertValue(nonZero, 4000, "DurationInStateNonZero");
+        }
+
+        /// <summary>
+        /// Without a configuration a standard calculator uses the Part 13 defaults (§4.2.1.2:
+        /// TreatUncertainAsBad True, PercentDataBad and PercentDataGood 100, no sloped extrapolation)
+        /// instead of failing: an interval without data is Bad_NoData, and Average is calculated as
+        /// with the defaults.
+        /// </summary>
+        [Test]
+        public void AStandardCalculatorWithoutAConfigurationUsesThePart13Defaults()
+        {
+            List<DataValue> raw = new List<DataValue> {
+                Raw(0, 1, StatusCodes.Good),
+                Raw(5, 3, StatusCodes.Good),
+                Raw(12, 4, StatusCodes.Good)
+            };
+            AggregateConfiguration defaults = new AggregateConfiguration {
+                UseServerCapabilitiesDefaults = false,
+                TreatUncertainAsBad = true,
+                PercentDataBad = 100,
+                PercentDataGood = 100,
+                UseSlopedExtrapolation = false
+            };
+
+            List<DataValue> withoutData = AggregateCalculatorRunner.Run(
+                ObjectIds.AggregateFunction_Average, new List<DataValue>(), At(0), At(10), 10000, false, null);
+            List<DataValue> average = AggregateCalculatorRunner.Run(
+                ObjectIds.AggregateFunction_Average, raw, At(0), At(10), 10000, false, null);
+            List<DataValue> expected = AggregateCalculatorRunner.Run(
+                ObjectIds.AggregateFunction_Average, raw, At(0), At(10), 10000, false, defaults);
+
+            AssertCode(withoutData[0], StatusCodes.BadNoData, "no data");
+            AssertCode(average[0], expected[0].StatusCode.CodeBits, "Average");
+            Assert.That(average[0].Value, Is.EqualTo(expected[0].Value), "Average");
+        }
+
         private static DataValue RunLive(string aggregateName, byte percentDataGood, byte percentDataBad, bool closeByPublish)
         {
             IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(

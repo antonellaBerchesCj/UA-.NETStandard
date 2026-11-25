@@ -502,11 +502,13 @@ namespace Opc.Ua.Server
                 return null;
             }
 
-            // first real raw value (jump over the BadBoundNotFound placeholders with Value = null).
-            // An array sample cannot be interpolated, so its type is not the type of an
-            // interpolated bound; casting a scalar to it would throw out of GetProcessedValue.
-            foreach (DataValue dv in node.List)
+            // first real raw value of the bounds in use, from the early bound on, not the oldest
+            // value still queued (jump over the BadBoundNotFound placeholders with Value = null and
+            // over Bad values). An array sample cannot be interpolated, so its type is not the type
+            // of an interpolated bound; casting a scalar to it would throw out of GetProcessedValue.
+            for (LinkedListNode<DataValue> ii = node; ii != null; ii = ii.Next)
             {
+                DataValue dv = ii.Value;
                 TypeInfo typeInfo = dv.WrappedValue.TypeInfo;
 
                 if (dv.Value != null && StatusCode.IsNotBad(dv.StatusCode) &&
@@ -590,7 +592,8 @@ namespace Opc.Ua.Server
 
             value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
 
-            TypeInfo originalType = RawDataType ?? start.WrappedValue.TypeInfo;
+            // the source data type is that of the raw values the bounds are taken from.
+            TypeInfo originalType = GetSourceType(slice) ?? start.WrappedValue.TypeInfo;
 
             // the bounds are values of the source data type (StartBound and EndBound, Table 50): a
             // raw bound is used as it is, an interpolated one is rounded to that type. Integer

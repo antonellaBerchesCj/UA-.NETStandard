@@ -84,7 +84,12 @@ namespace Opc.Ua.Server
             m_numericOnly = m_validDataTypes == AggregateManager.AggregateDataTypes.Numeric;
             m_valueInputs = GetValueInputs(aggregateId);
             m_outsideInputs = GetOutsideInputs(aggregateId);
-            Configuration = configuration;
+
+            // without a configuration a standard calculator uses the Part 13 defaults (§4.2.1.2:
+            // TreatUncertainAsBad True, PercentDataBad and PercentDataGood 100, no sloped
+            // extrapolation) instead of failing; a class derived from the standard calculators keeps
+            // the configuration it was given, as in 1.5.378.
+            Configuration = configuration ?? (m_part13Rules ? CreateDefaultConfiguration() : null);
             TimeFlowsBackward = endTime < startTime;
 
             if (processingInterval == 0)
@@ -566,6 +571,21 @@ namespace Opc.Ua.Server
         private protected bool UsesPart13Rules => m_part13Rules;
 
         /// <summary>
+        /// The Part 13 default configuration (§4.2.1.2), used when none is given.
+        /// </summary>
+        private static AggregateConfiguration CreateDefaultConfiguration()
+        {
+            return new AggregateConfiguration
+            {
+                UseServerCapabilitiesDefaults = false,
+                TreatUncertainAsBad = true,
+                PercentDataBad = 100,
+                PercentDataGood = 100,
+                UseSlopedExtrapolation = false
+            };
+        }
+
+        /// <summary>
         /// True if the type is AggregateCalculator or one of the standard calculator classes, not a
         /// class derived from them.
         /// </summary>
@@ -586,7 +606,7 @@ namespace Opc.Ua.Server
         /// TimeAverage and Total return a Double and use the real-valued bound (Part 13 §3.1.8), so
         /// their calculator clears it.
         /// </summary>
-        protected bool CastBoundsToSourceType { get; set; } = true;
+        private protected bool CastBoundsToSourceType { get; set; } = true;
 
         /// <summary>
         /// The configuration to use when processing.
@@ -623,30 +643,6 @@ namespace Opc.Ua.Server
         /// </summary>
         protected bool UsingExtrapolation { get; set; }
 
-
-        /// <summary>
-        /// Original data type of the raw values (e.g. Boolean, String, Double), before any aggregation.
-        /// Determines how regions are treated: types like Boolean/String aren't interpolatable,
-        /// so they follow different Duration rules than numeric types. Only scalar values count:
-        /// an array sample cannot be interpolated, so the type of a calculated value is never an
-        /// array type (a Variant cannot hold a scalar with an array TypeInfo).
-        /// </summary>
-        protected TypeInfo RawDataType
-        {
-            get
-            {
-                for (var i = m_values.First; i != null; i = i.Next)
-                {
-                    var typeInfo = i.Value.WrappedValue.TypeInfo;
-                    if (!i.Value.WrappedValue.IsNull && typeInfo != null && typeInfo.BuiltInType != BuiltInType.Null &&
-                        typeInfo.ValueRank < 0)
-                    {
-                        return typeInfo;
-                    }
-                }
-                return null;
-            }
-        }
 
         /// <summary>
         /// Compares timestamps for two DataValues according to the current UseServerTimestamp setting.
@@ -786,7 +782,7 @@ namespace Opc.Ua.Server
         /// </summary>
         /// <param name="value">The value to test.</param>
         /// <returns>True if the value is not Bad.</returns>
-        protected static bool IsBoundCandidate(DataValue value)
+        private protected static bool IsBoundCandidate(DataValue value)
         {
             return value != null && !StatusCode.IsBad(value.StatusCode);
         }
@@ -1893,7 +1889,7 @@ namespace Opc.Ua.Server
         /// A conversion error gives Bad_AggregateInvalidInputs (Part 13 Table 45: "errors attempting
         /// to perform data conversions").
         /// </summary>
-        public static DataValue SlopedInterpolate(
+        internal static DataValue SlopedInterpolate(
             DateTime timestamp,
             DataValue earlyBound,
             DataValue lateBound,
@@ -2151,7 +2147,7 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Returns the simple bound for the timestamp.
         /// </summary>
-        protected DataValue GetSimpleBound(DateTime timestamp, TimeSlice slice, bool useOriginalType)
+        private protected DataValue GetSimpleBound(DateTime timestamp, TimeSlice slice, bool useOriginalType)
         {
             // choose the start point
             LinkedListNode<DataValue> start = slice.EarlyBound ?? m_values.First;
@@ -2236,7 +2232,7 @@ namespace Opc.Ua.Server
         /// <param name="timestamp">The timestamp.</param>
         /// <param name="value">The raw value, null if none was found.</param>
         /// <returns>True if a raw value at or before the timestamp exists.</returns>
-        protected bool TryGetRawValueAtOrBefore(DateTime timestamp, out DataValue value)
+        private protected bool TryGetRawValueAtOrBefore(DateTime timestamp, out DataValue value)
         {
             value = null;
 
@@ -2269,9 +2265,20 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The values in the slice with Simple Bounding Values in the data type of the raw values
+        /// (an interpolated bound of an integer variable is rounded, as StartBound and EndBound
+        /// return it), for the aggregates that take a state from the bounds: DurationInStateZero
+        /// and DurationInStateNonZero (Part 13 §5.4.3.22, §5.4.3.23).
+        /// </summary>
+        private protected List<DataValue> GetValuesWithSourceTypeSimpleBounds(TimeSlice slice)
+        {
+            return GetValuesWithSimpleBoundsPart13(slice, true);
+        }
+
+        /// <summary>
         /// The OPC 10000-13 implementation of GetValuesWithSimpleBounds, used by the standard calculators.
         /// </summary>
-        private List<DataValue> GetValuesWithSimpleBoundsPart13(TimeSlice slice)
+        private List<DataValue> GetValuesWithSimpleBoundsPart13(TimeSlice slice, bool useOriginalType = false)
         {
             // check if slice is beyond end of available data.
             if (CompareTimestamps(slice.StartTime, m_values.Last) > 0 ||
@@ -2283,7 +2290,7 @@ namespace Opc.Ua.Server
             var values = new List<DataValue>();
 
             // add the start point.
-            DataValue startBound = GetSimpleBound(slice.StartTime, slice, useOriginalType: false);
+            DataValue startBound = GetSimpleBound(slice.StartTime, slice, useOriginalType: useOriginalType);
 
             if (startBound != null)
             {
@@ -2305,7 +2312,7 @@ namespace Opc.Ua.Server
             }
 
             // add the end point.
-            DataValue endBound = GetSimpleBound(slice.EndTime, slice, useOriginalType: false);
+            DataValue endBound = GetSimpleBound(slice.EndTime, slice, useOriginalType: useOriginalType);
 
             if (endBound != null)
             {
