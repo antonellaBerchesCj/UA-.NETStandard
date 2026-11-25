@@ -231,6 +231,7 @@ namespace Opc.Ua.Server.Tests
         /// </summary>
         [TestCase(false, 22)]
         [TestCase(true, 20)]
+        [Category("Part13Interpretation")]
         public void NumberOfTransitionsCountsUncertainValuesOnlyWhenUncertainIsNotBad(
             bool treatUncertainAsBad,
             int expectedTransitions)

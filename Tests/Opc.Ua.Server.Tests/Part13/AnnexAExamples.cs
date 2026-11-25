@@ -141,6 +141,32 @@ namespace Opc.Ua.Server.Tests.Part13
         {
             return Values.ConvertAll(v => v.ToDataValue(baseTime));
         }
+
+        /// <summary>
+        /// Returns the timestamps of the Annotations of the data set (AnnotationCount, Part 13
+        /// §5.4.3.20). Annex A writes them into the Notes of the raw value they annotate, each
+        /// starting with "ANNOTATION:"; Historian1 has two at 12:00:40, one at 12:00:50 and one at
+        /// 12:01:10, the other data sets have none.
+        /// </summary>
+        public List<DateTime> AnnotationTimes(DateTime baseTime)
+        {
+            const string marker = "ANNOTATION:";
+            List<DateTime> times = new List<DateTime>();
+
+            foreach (AnnexARawValue value in Values)
+            {
+                string notes = value.Notes ?? string.Empty;
+
+                for (int index = notes.IndexOf(marker, StringComparison.Ordinal);
+                    index >= 0;
+                    index = notes.IndexOf(marker, index + marker.Length, StringComparison.Ordinal))
+                {
+                    times.Add(baseTime + value.Time);
+                }
+            }
+
+            return times;
+        }
     }
 
     /// <summary>

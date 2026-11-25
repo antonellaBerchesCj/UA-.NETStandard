@@ -706,6 +706,43 @@ namespace Opc.Ua.Server.Tests.Part13
         }
 
         /// <summary>
+        /// Table 49: "Int = 0 or Int ≥ Range" gives one interval, [Start, End). An interval longer
+        /// than the range is that same interval, not the shortened "rest" of a range the interval
+        /// does not divide evenly (§5.3.3.2), so it is not Partial although data exists beyond the
+        /// end, and the result is the same as for 0 and for the range. Good raw values every 5 s
+        /// from -20 s to 40 s; request 0 s to 25 s (or 25 s to 0 s).
+        /// </summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        public void OneIntervalOfAtLeastTheRangeIsNotPartial(bool reverse)
+        {
+            List<DataValue> raw = new List<DataValue>();
+
+            for (int seconds = -20; seconds <= 40; seconds += 5)
+            {
+                raw.Add(Raw(seconds, seconds, StatusCodes.Good));
+            }
+
+            foreach (double interval in new[] { 0, 25000, 25001, 30000, 1e300 })
+            {
+                List<DataValue> results = AggregateCalculatorRunner.Run(
+                    ObjectIds.AggregateFunction_Count,
+                    raw,
+                    At(reverse ? 25 : 0),
+                    At(reverse ? 0 : 25),
+                    interval,
+                    false,
+                    Config(false));
+
+                string because = "ProcessingInterval " + interval.ToString(CultureInfo.InvariantCulture);
+                Assert.That(results.Count, Is.EqualTo(1), because);
+                Assert.That(results[0].StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good), because);
+                Assert.That(results[0].StatusCode.AggregateBits, Is.EqualTo(AggregateBits.Calculated), because + ": not Partial");
+                Assert.That(results[0].Value, Is.EqualTo(5), because);
+            }
+        }
+
+        /// <summary>
         /// Average uses Good raw values only (§5.4.3.5; upstream a07f4eb1a). The value based status
         /// (§5.4.3.2.1) counts a Good value as Good and a Bad value as Bad; an Uncertain value counts as
         /// Bad only with TreatUncertainAsBad = True (§4.2.1.2: "Uncertain is treated as defined above")
@@ -802,18 +839,26 @@ namespace Opc.Ua.Server.Tests.Part13
 
         #region TimeAverage2/Total2 non-Good data and the region at the end of data (§5.4.3.7, §5.4.3.9, §5.4.3.31)
         /// <summary>
-        /// §5.4.3.7: TimeAverage2 leaves all non-Good data out and shortens the interval by it; a
+        /// §5.4.3.7: TimeAverage2 leaves the non-Good data out and shortens the interval by it; a
         /// sub-interval that ends at a value that is left out uses its Good starting value. Total2 is
-        /// TimeAverage2 x the duration of the Good data (§5.4.3.9). The definition names non-Good
-        /// data, so TreatUncertainAsBad does not change the value (as for Count, Mantis 11495).
+        /// TimeAverage2 x the duration of the data used (§5.4.3.9). An Uncertain value is non-Good
+        /// only with TreatUncertainAsBad = True; with False it is included with the Good data for the
+        /// value and the status (§5.4.3.2.1), as the WG decided for Annex A Historian1 and Historian2
+        /// (Mantis 6187, 6188, 6190, 6192) and as 1.5.378 does.
         /// Sloped raw data: Good 10 at 0 s, Good 20 at 10 s, Uncertain 100 at 20 s, Good 30 at 30 s.
-        /// [0 s, 20 s): 10 to 20 sloped (150) plus 20 held to the Uncertain value (200): 350 / 20 s =
-        /// 17.5 (the sloped line to 100 would give 37.5). The status follows §5.4.3.2.1: Good with
-        /// TreatUncertainAsBad = False, Uncertain_DataSubNormal with True (10 s of 20 s Bad).
+        /// [0 s, 20 s): 10 to 20 sloped (150), then
+        /// - TreatUncertainAsBad = False: the sloped line to the Uncertain 100 (600): 750 / 20 s = 37.5,
+        ///   Good (the Uncertain end makes the region Uncertain, which counts as Good);
+        /// - TreatUncertainAsBad = True: 20 held to the value left out (200): 350 / 20 s = 17.5,
+        ///   Uncertain_DataSubNormal (10 s of 20 s count as Bad).
         /// </summary>
-        [TestCase(false, StatusCodes.Good)]
-        [TestCase(true, StatusCodes.UncertainDataSubNormal)]
-        public void TimeAverage2AndTotal2LeaveUncertainDataOut(bool treatUncertainAsBad, uint expectedCode)
+        [TestCase(false, 37.5, 750.0, StatusCodes.Good)]
+        [TestCase(true, 17.5, 350.0, StatusCodes.UncertainDataSubNormal)]
+        public void TimeAverage2AndTotal2LeaveUncertainDataOutOnlyWithTreatUncertainAsBad(
+            bool treatUncertainAsBad,
+            double expectedAverage,
+            double expectedTotal,
+            uint expectedCode)
         {
             List<DataValue> raw = new List<DataValue> {
                 Raw(0, 10, StatusCodes.Good),
@@ -825,20 +870,21 @@ namespace Opc.Ua.Server.Tests.Part13
             DataValue timeAverage2 = RunSingle(ObjectIds.AggregateFunction_TimeAverage2, raw, 0, 20, Config(treatUncertainAsBad));
             DataValue total2 = RunSingle(ObjectIds.AggregateFunction_Total2, raw, 0, 20, Config(treatUncertainAsBad));
 
-            AssertValue(timeAverage2, 17.5, "the Uncertain value is left out");
+            AssertValue(timeAverage2, expectedAverage, "TimeAverage2");
             AssertCode(timeAverage2, expectedCode, "§5.4.3.2.1");
-            AssertValue(total2, 350, "17.5 x 20 s of Good data");
+            AssertValue(total2, expectedTotal, "Total2");
             AssertCode(total2, expectedCode, "§5.4.3.2.1");
         }
 
         /// <summary>
-        /// An interval whose only data is Uncertain has no Good data to average, so TimeAverage2 and
-        /// Total2 have no value and are Bad (§5.4.3.7), whatever TreatUncertainAsBad is. Same data,
-        /// interval [20 s, 30 s): the Uncertain value at the start and nothing else.
+        /// An interval whose only data is Uncertain. With TreatUncertainAsBad = False the Uncertain
+        /// data is used and counts as Good (§5.4.3.2.1; Mantis 6187: Annex A Historian1 [12:00:35,
+        /// 12:00:40) is 30, Good). With True it is left out, so there is nothing to average:
+        /// TimeAverage2 and Total2 have no value and are Bad (§5.4.3.7). Same data, interval
+        /// [20 s, 30 s): the Uncertain 100 at the start, sloped to the Good 30 at the end: 650.
         /// </summary>
-        [TestCase(false)]
-        [TestCase(true)]
-        public void TimeAverage2AndTotal2WithoutGoodDataAreBad(bool treatUncertainAsBad)
+        [Test]
+        public void TimeAverage2AndTotal2WithOnlyUncertainData()
         {
             List<DataValue> raw = new List<DataValue> {
                 Raw(0, 10, StatusCodes.Good),
@@ -847,50 +893,63 @@ namespace Opc.Ua.Server.Tests.Part13
                 Raw(30, 30, StatusCodes.Good)
             };
 
+            DataValue timeAverage2 = RunSingle(ObjectIds.AggregateFunction_TimeAverage2, raw, 20, 30, Config(false));
+            AssertValue(timeAverage2, 65, "TreatUncertainAsBad = False: 650 / 10 s");
+            AssertCode(timeAverage2, StatusCodes.Good, "the Uncertain region counts as Good");
+
+            DataValue total2 = RunSingle(ObjectIds.AggregateFunction_Total2, raw, 20, 30, Config(false));
+            AssertValue(total2, 650, "TreatUncertainAsBad = False: 100 to 30 sloped over 10 s");
+            AssertCode(total2, StatusCodes.Good, "the Uncertain region counts as Good");
+
             foreach (NodeId aggregateId in new[] { ObjectIds.AggregateFunction_TimeAverage2, ObjectIds.AggregateFunction_Total2 })
             {
-                DataValue result = RunSingle(aggregateId, raw, 20, 30, Config(treatUncertainAsBad));
-                AssertCode(result, StatusCodes.Bad, "no Good data");
+                DataValue result = RunSingle(aggregateId, raw, 20, 30, Config(true));
+                AssertCode(result, StatusCodes.Bad, "TreatUncertainAsBad = True: no data left to use");
                 Assert.That(result.Value, Is.Null, "a Bad result has no value");
             }
         }
 
         /// <summary>
-        /// The region that starts at the last raw value lasts until the end of the interval like any
-        /// other region (§5.4.3.31, §5.4.3.32; DurationInState uses the same regions). For
-        /// TimeAverage2/Total2 the missing end bound is Bad_NoData (Tables 55, 57), and a
-        /// sub-interval that ends at a Bad value uses the Good starting value (§5.4.3.7). Raw: Good 0
-        /// at 0 s, Good 5 at 10 s (the last value); interval [0 s, 20 s), Partial (§5.3.3.2).
+        /// At the end of data the region that starts at the last raw value lasts one unit of the time
+        /// resolution, 1 ms, as in 1.5.378: no data exists after the last value (§5.4.2.4). Annex A
+        /// calculates DurationGood, PercentGood, DurationInState, TimeAverage2 and Total2 this way, and
+        /// the WG accepted its DurationInStateNonZero values (7001 and 10001) in Mantis 5049. Raw: Good
+        /// 0 at 0 s, Good 5 at 10 s (the last value); interval [0 s, 20 s), Partial (§5.3.3.2).
         /// </summary>
         [Test]
-        public void TheRegionAfterTheLastValueRunsToTheEndOfTheInterval()
+        public void TheRegionOfTheLastValueLastsOneMillisecondAtTheEndOfData()
         {
             List<DataValue> raw = new List<DataValue> {
                 Raw(0, 0, StatusCodes.Good),
                 Raw(10, 5, StatusCodes.Good)
             };
 
-            AssertValue(RunSingle(ObjectIds.AggregateFunction_DurationGood, raw, 0, 20, Config(false)), 20000, "DurationGood: 0 s to 20 s");
-            AssertValue(RunSingle(ObjectIds.AggregateFunction_PercentGood, raw, 0, 20, Config(false)), 100, "PercentGood");
-            AssertValue(RunSingle(ObjectIds.AggregateFunction_DurationInStateNonZero, raw, 0, 20, Config(false)), 10000, "the value 5 from 10 s to 20 s");
+            AssertValue(RunSingle(ObjectIds.AggregateFunction_DurationGood, raw, 0, 20, Config(false)), 10001, "DurationGood: 0 s to 10 s plus 1 ms");
+            AssertValue(RunSingle(ObjectIds.AggregateFunction_PercentGood, raw, 0, 20, Config(false)), 100, "PercentGood: all of the 10.001 s");
+            AssertValue(RunSingle(ObjectIds.AggregateFunction_DurationInStateNonZero, raw, 0, 20, Config(false)), 1, "the value 5 for 1 ms at 10 s");
             AssertValue(RunSingle(ObjectIds.AggregateFunction_DurationInStateZero, raw, 0, 20, Config(false)), 10000, "the value 0 from 0 s to 10 s");
 
             DataValue total2 = RunSingle(ObjectIds.AggregateFunction_Total2, raw, 0, 20, Config(false));
-            AssertValue(total2, 75, "0 to 5 sloped (25) plus 5 held for 10 s (50)");
+            AssertValue(total2, 25.005, "0 to 5 sloped (25) plus 5 held for 1 ms (0.005)");
             Assert.That(total2.StatusCode.AggregateBits & AggregateBits.Partial, Is.EqualTo(AggregateBits.Partial), "§5.3.3.2");
-            AssertValue(RunSingle(ObjectIds.AggregateFunction_TimeAverage2, raw, 0, 20, Config(false)), 3.75, "75 / 20 s");
+            AssertValue(RunSingle(ObjectIds.AggregateFunction_TimeAverage2, raw, 0, 20, Config(false)), 25.005 / 10.001, "25.005 / 10.001 s");
         }
         #endregion
 
         #region Duration rounding (Mantis 11499)
         /// <summary>
-        /// Mantis 11499 (UA call 2026-10-20): Part 13 will say that Duration values are rounded,
-        /// without fixing the algorithm. DurationGood and DurationBad are rounded to whole
-        /// milliseconds, half to even; PercentGood and PercentBad use the unrounded durations.
+        /// Mantis 11499, WG answer (UA call 2026-10-20): "Agreed NOT to make any changes to Parts 3-8
+        /// for this. Instead clarify in Part 13 for Duration, values should be rounded (without
+        /// specifying the algorithm)." That the values are rounded is the WG answer; half to even is
+        /// an interpretation (the rule TypeInfo.Cast uses for integer bounds). DurationGood and
+        /// DurationBad are each rounded on their own to whole milliseconds, so their sum can differ by
+        /// 1 ms from the rounded total of their regions (Good 1.5 ms and Bad 1.5 ms give 2 + 2), only
+        /// with sub-millisecond timestamps. PercentGood and PercentBad use the unrounded durations.
         /// Data: Good at 0, Bad at 2.5 ms, Good at 500 ms and 2 s; interval [0, 1 s). Good 2.5 + 500 =
         /// 502.5 ms -> 502, Bad 497.5 ms -> 498; 50.25 % and 49.75 %.
         /// </summary>
         [Test]
+        [Category("Part13Interpretation")]
         public void DurationGoodAndBadAreRoundedToWholeMilliseconds()
         {
             List<DataValue> raw = new List<DataValue> {
@@ -907,11 +966,13 @@ namespace Opc.Ua.Server.Tests.Part13
         }
 
         /// <summary>
-        /// DurationInStateZero and DurationInStateNonZero are Duration values too (Mantis 11499).
+        /// DurationInStateZero and DurationInStateNonZero are Duration values too (Mantis 11499), rounded
+        /// the same way (half to even is an interpretation, see above).
         /// Data: Good 1 at 0, Good 0 at 3.2345 ms, Good 1 at 600 ms and 2 s; interval [0, 1 s).
         /// NonZero 3.2345 + 400 = 403.2345 ms -> 403, Zero 596.7655 ms -> 597.
         /// </summary>
         [Test]
+        [Category("Part13Interpretation")]
         public void DurationInStateIsRoundedToWholeMilliseconds()
         {
             List<DataValue> raw = new List<DataValue> {
@@ -1017,6 +1078,34 @@ namespace Opc.Ua.Server.Tests.Part13
             Assert.That(results.Count, Is.EqualTo(2));
             AssertCode(results[0], StatusCodes.BadNoData, "[0, 20) is before the start of data");
             AssertAnnotationCount(results[1], 0, AggregateBits.Calculated | AggregateBits.Partial, "[20, 40) holds no Annotation");
+        }
+
+        /// <summary>
+        /// Only the history layer has the Annotations, so the calculator cannot tell "no Annotations"
+        /// from "none supplied". A host that queues the raw values but does not supply the
+        /// Annotations gets Bad_AggregateNotSupported for every interval ("If the Aggregate is not
+        /// valid for the Node", OPC 10000-11 §6.5.4.2), not a Good 0 that looks like a count.
+        /// </summary>
+        [Test]
+        public void AnnotationCountWithoutTheAnnotationsIsAggregateNotSupported()
+        {
+            List<DataValue> results = AggregateCalculatorRunner.Run(
+                ObjectIds.AggregateFunction_AnnotationCount,
+                AnnotatedRaw(),
+                At(0),
+                At(50),
+                10000,
+                false,
+                Config(false),
+                null);
+
+            Assert.That(results.Count, Is.EqualTo(5));
+
+            foreach (DataValue result in results)
+            {
+                Assert.That(result.StatusCode.Code, Is.EqualTo(StatusCodes.BadAggregateNotSupported), "no value, no aggregate bits");
+                Assert.That(result.WrappedValue.IsNull, Is.True);
+            }
         }
 
         private static List<DataValue> AnnotatedRaw()

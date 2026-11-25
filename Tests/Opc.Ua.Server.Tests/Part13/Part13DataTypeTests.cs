@@ -64,6 +64,11 @@ namespace Opc.Ua.Server.Tests.Part13
         /// A delta that does not fit into the data type of the raw values (a decrease of an unsigned
         /// value, or an overflow) cannot be converted to the result data type (Table 50), which is
         /// Bad_AggregateInvalidInputs (Table 45: errors attempting to perform data conversions).
+        /// Interpretation: Part 13 conflicts here. Tables 75 and 78 give Delta and DeltaBounds "Same as
+        /// Source", while §5.4.3.27 says that Delta "is negative if the latest value is less than the
+        /// earliest value"; for an unsigned source both cannot hold. The calculators keep the source
+        /// type. 1.5.378 threw an exception, and upstream master widens the result to the next signed
+        /// type instead. No Mantis issue answers this yet.
         /// </summary>
         [TestCase("Delta", BuiltInType.Byte, 20.0, 10.0)]
         [TestCase("Delta", BuiltInType.SByte, -100.0, 100.0)]
@@ -76,6 +81,7 @@ namespace Opc.Ua.Server.Tests.Part13
         [TestCase("DeltaBounds", BuiltInType.UInt32, 10.0, 5.0)]
         [TestCase("DeltaBounds", BuiltInType.Int32, -2000000000.0, 2000000000.0)]
         [TestCase("DeltaBounds", BuiltInType.UInt64, 10.0, 5.0)]
+        [Category("Part13Interpretation")]
         public void DeltaThatDoesNotFitTheRawDataTypeIsAnInvalidInput(
             string aggregateName,
             BuiltInType sourceType,
@@ -93,6 +99,87 @@ namespace Opc.Ua.Server.Tests.Part13
 
             Assert.That(result.StatusCode.CodeBits, Is.EqualTo(StatusCodes.BadAggregateInvalidInputs), aggregateName);
             Assert.That(result.Value, Is.Null, aggregateName);
+        }
+
+        /// <summary>
+        /// Delta is "the difference between the earliest and latest Good raw values" (§5.4.3.27) and
+        /// DeltaBounds "the difference between the StartBound and the EndBound" (§5.4.3.30), in the
+        /// data type of the raw values (Tables 75, 78). A Double cannot hold every Int64 or UInt64
+        /// value, so integer deltas are exact: 0 to Int64.MaxValue is Int64.MaxValue, which fits and is
+        /// not refused, and 2^53 + 1 - 2^53 is 1, not 0. Raw: start value at 0 s, end value at 5 s,
+        /// 10 s and 20 s; interval [0 s, 10 s), so the bounds of DeltaBounds are the raw values.
+        /// </summary>
+        [TestCase("Delta", BuiltInType.Int64, "0", "9223372036854775807", "9223372036854775807")]
+        [TestCase("Delta", BuiltInType.Int64, "9007199254740992", "9007199254740993", "1")]
+        [TestCase("Delta", BuiltInType.Int64, "-9223372036854775808", "-1", "9223372036854775807")]
+        [TestCase("Delta", BuiltInType.UInt64, "0", "18446744073709551615", "18446744073709551615")]
+        [TestCase("Delta", BuiltInType.UInt64, "9007199254740992", "9007199254740993", "1")]
+        [TestCase("DeltaBounds", BuiltInType.Int64, "0", "9223372036854775807", "9223372036854775807")]
+        [TestCase("DeltaBounds", BuiltInType.Int64, "9007199254740992", "9007199254740993", "1")]
+        [TestCase("DeltaBounds", BuiltInType.UInt64, "0", "18446744073709551615", "18446744073709551615")]
+        public void IntegerDeltaIsExact(
+            string aggregateName,
+            BuiltInType sourceType,
+            string startText,
+            string endText,
+            string expectedText)
+        {
+            List<DataValue> raw = new List<DataValue> {
+                Integer(0, sourceType, startText),
+                Integer(5, sourceType, endText),
+                Integer(10, sourceType, endText),
+                Integer(20, sourceType, endText)
+            };
+
+            DataValue result = RunSingle(aggregateName, raw, 0, 10, false, Config(false));
+
+            Assert.That(
+                result.StatusCode.CodeBits,
+                Is.EqualTo(StatusCodes.Good),
+                aggregateName + ": " + AggregateResultComparer.FormatStatus(result.StatusCode));
+            AssertType(result, sourceType, aggregateName);
+            Assert.That(
+                Convert.ToDecimal(result.Value, CultureInfo.InvariantCulture),
+                Is.EqualTo(decimal.Parse(expectedText, CultureInfo.InvariantCulture)),
+                aggregateName);
+        }
+
+        /// <summary>
+        /// The delta of two finite Float or Double values that overflows the type is not their
+        /// difference, so it is Bad_AggregateInvalidInputs (Table 45), as an integer delta that does
+        /// not fit, instead of Good with an infinite value. Raw: -MaxValue at 0 s, MaxValue at 5 s,
+        /// 10 s and 20 s; interval [0 s, 10 s).
+        /// </summary>
+        [TestCase("Delta", BuiltInType.Double)]
+        [TestCase("Delta", BuiltInType.Float)]
+        [TestCase("DeltaBounds", BuiltInType.Double)]
+        [TestCase("DeltaBounds", BuiltInType.Float)]
+        public void FloatingPointDeltaThatOverflowsIsAnInvalidInput(string aggregateName, BuiltInType sourceType)
+        {
+            double maximum = sourceType == BuiltInType.Float ? float.MaxValue : double.MaxValue;
+            List<DataValue> raw = new List<DataValue> {
+                Typed(0, sourceType, -maximum),
+                Typed(5, sourceType, maximum),
+                Typed(10, sourceType, maximum),
+                Typed(20, sourceType, maximum)
+            };
+
+            DataValue result = RunSingle(aggregateName, raw, 0, 10, false, Config(false));
+
+            Assert.That(
+                result.StatusCode.CodeBits,
+                Is.EqualTo(StatusCodes.BadAggregateInvalidInputs),
+                aggregateName + ": " + AggregateResultComparer.FormatStatus(result.StatusCode));
+            Assert.That(result.Value, Is.Null, aggregateName);
+        }
+
+        private static DataValue Integer(double seconds, BuiltInType type, string text)
+        {
+            object value = type == BuiltInType.Int64
+                ? (object)long.Parse(text, CultureInfo.InvariantCulture)
+                : ulong.Parse(text, CultureInfo.InvariantCulture);
+            Variant variant = new Variant(value, new TypeInfo(type, ValueRanks.Scalar));
+            return new DataValue(variant, StatusCodes.Good, At(seconds), At(seconds));
         }
         #endregion
 
@@ -234,6 +321,76 @@ namespace Opc.Ua.Server.Tests.Part13
                 result.StatusCode.CodeBits,
                 Is.EqualTo(StatusCodes.BadNoData),
                 aggregateName + ": " + AggregateResultComparer.FormatStatus(result.StatusCode));
+        }
+        #endregion
+
+        #region Minimum2, Maximum2 and Range2 keep the raw values (Tables 63, 64, 67)
+        /// <summary>
+        /// Tables 63 and 64: Minimum2/Maximum2 return the source data type, and a raw minimum
+        /// (maximum) is returned as it is (Raw: "If a raw value is the Minimum"); Range2 is the
+        /// difference of the Maximum2 and Minimum2 values (§5.4.3.19). Only a calculated bound is
+        /// converted to the source type, so a raw value near the Int64/UInt64 limit that is not the
+        /// result does not make the interval Bad_AggregateInvalidInputs (Table 45). Raw: 5@0, the
+        /// limit @4, 10@8, 20@10; interval [0 s, 10 s).
+        /// </summary>
+        [TestCase(BuiltInType.Int64)]
+        [TestCase(BuiltInType.UInt64)]
+        public void Minimum2AndRange2AreNotRefusedForARawValueNearTheLimit(BuiltInType type)
+        {
+            object limit = type == BuiltInType.Int64 ? (object)long.MaxValue : ulong.MaxValue;
+            List<DataValue> raw = new List<DataValue> {
+                Typed(0, type, 5),
+                new DataValue(new Variant(limit), StatusCodes.Good, At(4), At(4)),
+                Typed(8, type, 10),
+                Typed(10, type, 20)
+            };
+
+            DataValue minimum2 = RunSingle("Minimum2", raw, 0, 10, false, Config(false));
+            Assert.That(minimum2.StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good), "Minimum2: " + AggregateResultComparer.FormatStatus(minimum2.StatusCode));
+            AssertType(minimum2, type, "Minimum2 returns the source data type");
+            AssertValue(minimum2, 5, "Minimum2: the raw value 5");
+
+            DataValue range2 = RunSingle("Range2", raw, 0, 10, false, Config(false));
+            Assert.That(range2.StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good), "Range2: " + AggregateResultComparer.FormatStatus(range2.StatusCode));
+            AssertType(range2, BuiltInType.Double, "Range2 returns a Double, as in 1.5.378");
+            Assert.That((double)range2.Value, Is.EqualTo(Convert.ToDouble(limit, CultureInfo.InvariantCulture) - 5));
+        }
+
+        /// <summary>
+        /// A raw value of another numeric type keeps its type and value, as in 1.5.378: in an Int32
+        /// series with a raw Double 2.4, Minimum2 is the raw 2.4 (rounding it to the Int32 2 would
+        /// change a raw value); with a raw Double 1e20, Minimum2 is the Int32 5, Maximum2 the raw
+        /// Double 1e20 and Range2 1e20 - 5, instead of Bad_AggregateInvalidInputs for a value that
+        /// does not fit an Int32. Raw: Int32 5@0, the Double @4, Int32 10@8, Int32 20@10.
+        /// </summary>
+        [Test]
+        public void Minimum2AndMaximum2KeepARawValueOfAnotherNumericType()
+        {
+            DataValue minimum2 = RunSingle("Minimum2", MixedSeries(2.4), 0, 10, false, Config(false));
+            AssertType(minimum2, BuiltInType.Double, "Minimum2: the raw Double keeps its type");
+            AssertValue(minimum2, 2.4, "Minimum2: the raw value 2.4");
+
+            minimum2 = RunSingle("Minimum2", MixedSeries(1e20), 0, 10, false, Config(false));
+            AssertType(minimum2, BuiltInType.Int32, "Minimum2: the raw Int32 5");
+            AssertValue(minimum2, 5, "Minimum2: the raw value 5");
+
+            DataValue maximum2 = RunSingle("Maximum2", MixedSeries(1e20), 0, 10, false, Config(false));
+            AssertType(maximum2, BuiltInType.Double, "Maximum2: the raw Double keeps its type");
+            Assert.That((double)maximum2.Value, Is.EqualTo(1e20), "Maximum2: the raw value 1e20");
+
+            DataValue range2 = RunSingle("Range2", MixedSeries(1e20), 0, 10, false, Config(false));
+            Assert.That(range2.StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good), "Range2: " + AggregateResultComparer.FormatStatus(range2.StatusCode));
+            Assert.That((double)range2.Value, Is.EqualTo(1e20 - 5), "Range2 = Maximum2 - Minimum2");
+        }
+
+        private static List<DataValue> MixedSeries(double value)
+        {
+            return new List<DataValue> {
+                Typed(0, BuiltInType.Int32, 5),
+                Typed(4, BuiltInType.Double, value),
+                Typed(8, BuiltInType.Int32, 10),
+                Typed(10, BuiltInType.Int32, 20)
+            };
         }
         #endregion
 

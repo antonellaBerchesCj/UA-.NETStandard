@@ -41,17 +41,22 @@ using NUnit.Framework;
 namespace Opc.Ua.Server.Tests.Part13
 {
     /// <summary>
-    /// Compares every aggregate result with the result of the 1.5.378 release branch.
+    /// Compares the results of <see cref="AggregateBehaviourMatrix"/> with the results of the
+    /// 1.5.378 release branch: a regression check on the Annex A histories, not the list of
+    /// behaviour changes (that list is in Docs/HistorianAggregateBackport.md).
     /// </summary>
     /// <remarks>
     /// Master378AggregateResults.txt.gz holds the output of <see cref="AggregateBehaviourMatrix"/>
     /// compiled against the 1.5.378 release branch (see README.md). Every result that differs from
     /// it must be explained by one of the rules below, and each rule names the Part 13 clause that
     /// requires the change. A rule computes the expected result from the raw data, from the
-    /// definition of the aggregate or from another 1.5.378 result; only where noted it leaves a
-    /// field open. The rules are also applied to the results that did not change, so a rule that
-    /// is too broad fails as well. A rule that explains no difference fails the test, so the list
-    /// cannot keep stale entries.
+    /// definition of the aggregate or from another 1.5.378 result, but some rules leave fields of
+    /// the results they apply to open: the code, data type, value or aggregate bits are then not
+    /// compared (the code of <see cref="MayGetWorse"/> is only checked to be no better than in
+    /// 1.5.378), and a change in them is not detected. The test output lists, per rule, how many
+    /// results have which fields open. The rules are also applied to the results that did not
+    /// change, so a rule that is too broad fails as well. A rule that explains no difference fails
+    /// the test, so the list cannot keep stale entries.
     /// </remarks>
     [TestFixture]
     [Category("Part13")]
@@ -156,8 +161,10 @@ namespace Opc.Ua.Server.Tests.Part13
 
             var context = new Context(master, branch);
             var used = new Dictionary<string, int>(StringComparer.Ordinal);
+            var openCounts = new Dictionary<string, Dictionary<OpenFields, int>>(StringComparer.Ordinal);
             var failures = new List<string>();
             int differences = 0;
+            int resultsWithOpenFields = 0;
 
             foreach (Rule rule in s_rules)
             {
@@ -169,13 +176,34 @@ namespace Opc.Ua.Server.Tests.Part13
                 var row = new Row(context, result);
                 var expected = new Expectation(row.Master);
                 var hits = new List<string>();
+                var openedBy = new Dictionary<OpenFields, string>();
 
                 foreach (Rule rule in s_rules)
                 {
                     if (rule.Applies(row))
                     {
+                        OpenFields before = expected.GetOpenFields();
+                        uint ignoredBitsBefore = expected.IgnoredBits;
                         rule.Apply(row, expected);
                         hits.Add(rule.Id);
+                        RecordOpenedFields(openedBy, rule.Id, before, ignoredBitsBefore, expected);
+                    }
+                }
+
+                if (openedBy.Count > 0)
+                {
+                    resultsWithOpenFields++;
+
+                    foreach (KeyValuePair<OpenFields, string> opened in openedBy)
+                    {
+                        if (!openCounts.TryGetValue(opened.Value, out Dictionary<OpenFields, int> counts))
+                        {
+                            counts = [];
+                            openCounts[opened.Value] = counts;
+                        }
+
+                        counts.TryGetValue(opened.Key, out int count);
+                        counts[opened.Key] = count + 1;
                     }
                 }
 
@@ -217,6 +245,26 @@ namespace Opc.Ua.Server.Tests.Part13
             foreach (Rule rule in s_rules)
             {
                 summary.AppendLine(string.Format(CultureInfo.InvariantCulture, "  {0,-30} {1,5}  {2}", rule.Id, used[rule.Id], rule.Reason));
+            }
+
+            // the fields the rules leave open are not compared (or, for the code of MayGetWorse, only
+            // checked to be no better than 1.5.378), so a change in them is not detected.
+            summary.AppendLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} results have fields that are not compared, or only partly; a change in them is not detected:",
+                resultsWithOpenFields));
+
+            foreach (Rule rule in s_rules)
+            {
+                if (openCounts.TryGetValue(rule.Id, out Dictionary<OpenFields, int> counts))
+                {
+                    summary.AppendLine(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "  {0,-30} {1}",
+                        rule.Id,
+                        string.Join(", ", counts.OrderBy(c => c.Key).Select(c => FieldName(c.Key) + " " +
+                            c.Value.ToString(CultureInfo.InvariantCulture)))));
+                }
             }
 
             TestContext.Out.WriteLine(summary.ToString());
@@ -327,8 +375,8 @@ namespace Opc.Ua.Server.Tests.Part13
                 "DURATION-DATA-POINT-STATUS",
                 "5.4.3.31-34: a region is Good (Bad) if its data point is Good (Bad); the first region has the status " +
                 "of the data point at or before the start, Bad if there is none; Uncertain counts for neither and " +
-                "TreatUncertainAsBad does not apply (Mantis 11425). The region that starts at the last value runs to " +
-                "the end of the interval like any other region (1.5.378 ended it after 1 ms). Durations are rounded to " +
+                "TreatUncertainAsBad does not apply (Mantis 11425). At the end of data the region that starts at the " +
+                "last value lasts 1 ms, as in 1.5.378 (5.4.2.4, Annex A, Mantis 5049). Durations are rounded to " +
                 "whole milliseconds (Mantis 11499), percentages use the unrounded durations.",
                 r => IsOneOf(r.Aggregate, "DurationGood", "DurationBad", "PercentGood", "PercentBad") && r.Master.Code == kGood,
                 (r, e) => {
@@ -472,10 +520,11 @@ namespace Opc.Ua.Server.Tests.Part13
                 (r, e) => e.CopyFrom(r.BranchOf("Interpolative", false))),
             new Rule(
                 "TA2-TOTAL2-GOOD-DATA-ONLY",
-                "5.4.3.7, 5.4.3.9, Tables 55, 57: TimeAverage2 and Total2 use only Good data, also with " +
-                "TreatUncertainAsBad = False (the definition names non-Good data, as Count does; Mantis 11495); a " +
-                "sub-interval that ends at a value left out, or at the missing end bound after the last value, uses " +
-                "its Good starting value; without Good data the result is Bad. The value is computed from the raw data.",
+                "5.4.3.7, 5.4.3.9, Tables 55, 57: TimeAverage2 and Total2 leave the non-Good data out; an Uncertain " +
+                "value or bound is non-Good only with TreatUncertainAsBad = True (5.4.3.2.1; Mantis 6187, 6190); a " +
+                "sub-interval that ends at a value left out uses its Good starting value, and at the end of data the " +
+                "region of the last value lasts 1 ms, as in 1.5.378 (5.4.2.4, Mantis 5049); without Good data the " +
+                "result is Bad. The value is computed from the raw data.",
                 r => IsOneOf(r.Aggregate, "TimeAverage2", "Total2"),
                 (r, e) => {
                     GoodDataArea(r, out double area, out double duration, out bool beyondData, out bool nonBadData);
@@ -503,17 +552,9 @@ namespace Opc.Ua.Server.Tests.Part13
                     }
                 }),
             new Rule(
-                "DURATIONINSTATE-LAST-REGION",
-                "5.4.3.22, 5.4.3.23: DurationInState uses the same regions as DurationGood, so the region that starts " +
-                "at the last value runs to the end of the interval (1.5.378 ended it after 1 ms). The duration is " +
-                "computed from the raw data.",
-                r => IsOneOf(r.Aggregate, "DurationInStateZero", "DurationInStateNonZero") &&
-                    r.Early <= r.EndOfData && r.EndOfData < r.Late && !StatusCode.IsBad(r.Master.Code),
-                (r, e) => e.Value = Number(DurationInState(r, r.Aggregate == "DurationInStateNonZero"))),
-            new Rule(
                 "ANNOTATIONCOUNT-COUNTS-ANNOTATIONS",
                 "5.4.3.20, Table 68: AnnotationCount counts the Annotations in the interval, not the raw values (Mantis " +
-                "11500). The histories have no Annotations, so an interval within the data is 0 (Good, Calculated), and " +
+                "11500). The matrix passes no Annotations, so an interval within the data is 0 (Good, Calculated), and " +
                 "an interval before the start or after the end of data is Bad_NoData.",
                 r => r.Aggregate == "AnnotationCount",
                 (r, e) => {
@@ -539,10 +580,12 @@ namespace Opc.Ua.Server.Tests.Part13
                 }),
             new Rule(
                 "TRANSITIONS-UNCERTAIN-IS-BAD",
-                "5.4.3.24, 4.2.1.2: NumberOfTransitions uses the non-Bad values and says nothing about Uncertain " +
-                "values, so with TreatUncertainAsBad = True an Uncertain value in the interval is Bad and is not " +
-                "counted. The previous value is the bound, a non-Bad value prior to the interval (Table 72), and " +
-                "TreatUncertainAsBad does not apply to bounds (Mantis 11462). The count is computed from the raw data.",
+                "Interpretation (Part13Interpretation). 5.4.3.24, 4.2.1.2: NumberOfTransitions uses the non-Bad values " +
+                "and says nothing about Uncertain values, so with TreatUncertainAsBad = True an Uncertain value in the " +
+                "interval is Bad and is not counted. The previous value (Table 72) is chosen the same way, the last Good " +
+                "value before the interval, so the count does not depend on the interval boundaries (Annex A Historian2 " +
+                "to 4). The count is computed from the raw data with the same reading, so this rule checks that the " +
+                "calculator applies it consistently, not the reading itself.",
                 r => r.Aggregate == "NumberOfTransitions" && r.TreatUncertainAsBad && !StatusCode.IsBad(r.Master.Code) &&
                     (r.Inside.Any(p => p.IsUncertain) || PreviousNonBad(r)?.IsUncertain == true),
                 (r, e) => e.Value = Number(Transitions(r))),
@@ -574,10 +617,12 @@ namespace Opc.Ua.Server.Tests.Part13
                 }),
             new Rule(
                 "TABLE-50-NUMERIC-ONLY",
-                "5.4.2.3, Table 50: the numeric aggregates do not support Boolean data; an interval that uses a " +
-                "non-Bad Boolean value (in the interval, or the value a bound is taken from) is " +
-                "Bad_AggregateInvalidInputs (Table 45). Historian4 is the Boolean history.",
-                r => s_numericOnly.Contains(r.Aggregate, StringComparer.Ordinal) && r.HasBooleanValues && UsesNonBadValue(r),
+                "5.4.2.3, Table 50: the numeric aggregates do not support Boolean data; an interval that reads a " +
+                "Boolean value (in the interval, or the value a bound is taken from) is Bad_AggregateInvalidInputs " +
+                "(Table 45: the value \"could not be derived due to invalid data inputs\"). In the interval Average, " +
+                "Delta, StandardDeviation and Variance read only Good values, the others also Uncertain values with " +
+                "TreatUncertainAsBad = False. Historian4 is the Boolean history.",
+                r => s_numericOnly.Contains(r.Aggregate, StringComparer.Ordinal) && r.HasBooleanValues && ReadsNonBadValue(r),
                 (r, e) => {
                     e.Constraints.Clear();
                     e.Timestamp = s_start.AddSeconds(r.Reverse ? r.Late : r.Early).ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
@@ -600,6 +645,70 @@ namespace Opc.Ua.Server.Tests.Part13
                 (r, e) => e.AddBits(kCalculated))
         ];
 
+        /// <summary>
+        /// The fields of an expected result that a rule leaves open: not compared, or for SomeBits
+        /// compared without the IgnoredBits.
+        /// </summary>
+        [Flags]
+        private enum OpenFields
+        {
+            None = 0,
+            Code = 1,
+            Type = 2,
+            Value = 4,
+            Bits = 8,
+            SomeBits = 16
+        }
+
+        private static readonly OpenFields[] s_openFieldValues = [
+            OpenFields.Code, OpenFields.Type, OpenFields.Value, OpenFields.Bits, OpenFields.SomeBits
+        ];
+
+        /// <summary>
+        /// Records which rule left each field of a result open: the rule that opened it (for
+        /// SomeBits the last rule that changed the IgnoredBits). A field a later rule closes again is
+        /// compared, so it is removed.
+        /// </summary>
+        private static void RecordOpenedFields(
+            Dictionary<OpenFields, string> openedBy,
+            string ruleId,
+            OpenFields before,
+            uint ignoredBitsBefore,
+            Expectation expected)
+        {
+            OpenFields after = expected.GetOpenFields();
+
+            foreach (OpenFields field in s_openFieldValues)
+            {
+                if ((after & field) == 0)
+                {
+                    openedBy.Remove(field);
+                }
+                else if ((before & field) == 0 ||
+                    (field == OpenFields.SomeBits && expected.IgnoredBits != ignoredBitsBefore))
+                {
+                    openedBy[field] = ruleId;
+                }
+            }
+        }
+
+        private static string FieldName(OpenFields field)
+        {
+            switch (field)
+            {
+                case OpenFields.Code:
+                    return "code";
+                case OpenFields.Type:
+                    return "data type";
+                case OpenFields.Value:
+                    return "value";
+                case OpenFields.Bits:
+                    return "bits";
+                default:
+                    return "Partial/info-type bits";
+            }
+        }
+
         private static void MayGetWorse(Row row, Expectation e)
         {
             Result master = row.Master;
@@ -607,6 +716,12 @@ namespace Opc.Ua.Server.Tests.Part13
             e.TypeOpen = true;
             bool valueWasOpen = e.ValueOpen;
             e.ValueOpen = true;
+
+            // the constraint below still checks the value (a Bad result has none).
+            if (!valueWasOpen)
+            {
+                e.ConstrainedFields |= OpenFields.Value;
+            }
 
             // a Bad Count has no aggregate bits (as in 1.5.378).
             if (row.Aggregate == "Count")
@@ -630,13 +745,18 @@ namespace Opc.Ua.Server.Tests.Part13
         }
 
         /// <summary>
-        /// True if the aggregate uses a non-Bad raw value for the interval: a value in the interval
-        /// (not for Interpolative and DeltaBounds) or the value a bound at the start or end time is
-        /// taken from. The data is Stepped, so a bound uses the value at or before its time;
-        /// Interpolated Bounding Values skip Bad values (3.1.8), Simple Bounding Values do not (3.1.9).
+        /// True if the aggregate reads a non-Bad raw value for the interval: a value in the interval
+        /// that it reads (not for Interpolative and DeltaBounds; Good values for Average, Delta,
+        /// StandardDeviation and Variance, also Uncertain values for the others with
+        /// TreatUncertainAsBad = False) or the value a bound at the start or end time is taken from.
+        /// The data is Stepped, so a bound uses the value at or before its time; Interpolated Bounding
+        /// Values skip Bad values (3.1.8), Simple Bounding Values do not (3.1.9).
         /// </summary>
-        private static bool UsesNonBadValue(Row row)
+        private static bool ReadsNonBadValue(Row row)
         {
+            bool goodOnly = row.Aggregate == "Average" || row.Aggregate == "Delta" ||
+                row.Aggregate.StartsWith("StandardDeviation", StringComparison.Ordinal) ||
+                row.Aggregate.StartsWith("Variance", StringComparison.Ordinal);
             bool interpolated = IsOneOf(row.Aggregate, "Interpolative", "TimeAverage", "Total");
 
             bool BoundSource(double time)
@@ -652,7 +772,8 @@ namespace Opc.Ua.Server.Tests.Part13
                 return BoundSource(row.Reverse ? row.Late : row.Early);
             }
 
-            if (row.Aggregate != "DeltaBounds" && row.Inside.Any(p => !p.IsBad))
+            if (row.Aggregate != "DeltaBounds" &&
+                row.Inside.Any(p => p.IsGood || (p.IsUncertain && !goodOnly && !row.TreatUncertainAsBad)))
             {
                 return true;
             }
@@ -747,10 +868,10 @@ namespace Opc.Ua.Server.Tests.Part13
         }
 
         /// <summary>
-        /// TimeAverage2/Total2 over the Good data (5.4.3.7): the Simple Bounding Values and the raw
-        /// values strictly inside the interval are the points; a region counts if it starts at a Good
-        /// point, with a sloped line to a Good end point (Stepped = False) and the starting value
-        /// otherwise.
+        /// TimeAverage2/Total2 over the usable data (5.4.3.7): the Simple Bounding Values and the raw
+        /// values strictly inside the interval are the points; a region counts if it starts at a usable
+        /// point (Good, or Uncertain with TreatUncertainAsBad = False: 5.4.3.2.1, Mantis 6187, 6190),
+        /// with a sloped line to a usable end point (Stepped = False) and the starting value otherwise.
         /// </summary>
         private static void GoodDataArea(Row row, out double area, out double duration, out bool beyondData, out bool nonBadData)
         {
@@ -764,66 +885,39 @@ namespace Opc.Ua.Server.Tests.Part13
                 return;
             }
 
-            var points = new List<(double T, double Value, bool Good, bool NonBad)>();
+            bool Usable(uint code)
+            {
+                return StatusCode.IsGood(code) || (StatusCode.IsUncertain(code) && !row.TreatUncertainAsBad);
+            }
+
+            var points = new List<(double T, double Value, bool Usable, bool NonBad)>();
             Bound start = SimpleBound(row, row.Early, false);
-            points.Add((row.Early, ToNumber(start.Value), start.Code == kGood, !StatusCode.IsBad(start.Code)));
+            points.Add((row.Early, ToNumber(start.Value), Usable(start.Code), !StatusCode.IsBad(start.Code)));
             points.AddRange(row.Real.Where(p => p.T > row.Early && p.T < row.Late)
-                .Select(p => (p.T, p.IsBad ? 0 : p.Number, p.IsGood, !p.IsBad)));
+                .Select(p => (p.T, p.IsBad ? 0 : p.Number, Usable(p.Code), !p.IsBad)));
             Bound end = SimpleBound(row, row.Late, false);
-            points.Add((row.Late, ToNumber(end.Value), end.Code == kGood, !StatusCode.IsBad(end.Code)));
+            points.Add((row.Late, ToNumber(end.Value), Usable(end.Code), !StatusCode.IsBad(end.Code)));
 
             for (int ii = 0; ii < points.Count - 1; ii++)
             {
-                double length = points[ii + 1].T - points[ii].T;
+                double length = ii + 1 == points.Count - 1 && points[ii].Usable && EndsAtEndOfData(row, points[ii].T)
+                    ? kEndOfDataRegion
+                    : points[ii + 1].T - points[ii].T;
 
                 if (length > 0 && points[ii].NonBad)
                 {
                     nonBadData = true;
                 }
 
-                if (!points[ii].Good)
+                if (!points[ii].Usable)
                 {
                     continue;
                 }
 
-                bool sloped = !row.IsStepped && points[ii + 1].Good;
+                bool sloped = !row.IsStepped && points[ii + 1].Usable;
                 area += sloped ? (points[ii].Value + points[ii + 1].Value) * length / 2 : points[ii].Value * length;
                 duration += length;
             }
-        }
-
-        /// <summary>
-        /// DurationInStateZero/NonZero in milliseconds: the regions start at the Simple Bounding
-        /// start value and at every raw value inside the interval; a region counts if its point is
-        /// Good and in the state.
-        /// </summary>
-        private static double DurationInState(Row row, bool nonZero)
-        {
-            var points = new List<(double T, object Value, bool Good)>();
-            Bound start = SimpleBound(row, row.Early, false);
-            points.Add((row.Early, start.Value, start.Code == kGood));
-            points.AddRange(row.Real.Where(p => p.T > row.Early && p.T < row.Late).Select(p => (p.T, p.Value, p.IsGood)));
-            double total = 0;
-
-            for (int ii = 0; ii < points.Count; ii++)
-            {
-                double end = ii + 1 < points.Count ? points[ii + 1].T : row.Late;
-
-                if (!points[ii].Good)
-                {
-                    continue;
-                }
-
-                bool isNonZero = ToNumber(points[ii].Value) != 0;
-
-                if (isNonZero == nonZero)
-                {
-                    total += end - points[ii].T;
-                }
-            }
-
-            // rounded to whole milliseconds (Mantis 11499).
-            return Math.Round(Math.Round(total * 1000, 6), MidpointRounding.ToEven);
         }
 
         /// <summary>The last non-Bad raw value before the interval (chronologically).</summary>
@@ -834,11 +928,12 @@ namespace Opc.Ua.Server.Tests.Part13
 
         /// <summary>
         /// NumberOfTransitions with TreatUncertainAsBad = True: the Good values in the interval are
-        /// compared, starting with the last non-Bad value before the interval (the bound, Table 72).
+        /// compared, starting with the last Good value before the interval (Table 72; the previous
+        /// value is chosen like the values in the interval).
         /// </summary>
         private static int Transitions(Row row)
         {
-            Point previous = PreviousNonBad(row);
+            Point previous = row.Real.LastOrDefault(p => p.IsGood && (row.Reverse ? p.T <= row.Early : p.T < row.Early));
             object last = previous?.Value;
             bool hasLast = previous != null;
             int count = 0;
@@ -942,6 +1037,22 @@ namespace Opc.Ua.Server.Tests.Part13
         }
 
         /// <summary>
+        /// The length in seconds of the region that starts at the last raw value when the data ends
+        /// inside the interval: one unit of the time resolution, 1 ms, as in 1.5.378 (5.4.2.4; Annex A,
+        /// whose DurationInStateNonZero values 7001 and 10001 the WG accepted in Mantis 5049).
+        /// </summary>
+        private const double kEndOfDataRegion = 0.001;
+
+        /// <summary>
+        /// True if a region that starts at the time is the region of the last raw value and the data
+        /// ends inside the interval, so that its end bound is Bad_NoData.
+        /// </summary>
+        private static bool EndsAtEndOfData(Row row, double time)
+        {
+            return time == row.EndOfData && row.EndOfData < row.Late;
+        }
+
+        /// <summary>
         /// DurationGood or DurationBad (5.4.3.31, 5.4.3.32) in milliseconds, and the width of the regions.
         /// </summary>
         private static double Duration(Row row, bool good, out double width)
@@ -955,9 +1066,15 @@ namespace Opc.Ua.Server.Tests.Part13
 
             for (int ii = 0; ii < edges.Count; ii++)
             {
-                double end = ii + 1 < edges.Count ? edges[ii + 1].Time : row.Late;
-
                 Point point = edges[ii].Point;
+
+                // the region of a usable last raw value (Good, or Uncertain with TreatUncertainAsBad =
+                // False) lasts 1 ms at the end of data.
+                bool usable = point != null && (point.IsGood || (point.IsUncertain && !row.TreatUncertainAsBad));
+                double end = ii + 1 < edges.Count
+                    ? edges[ii + 1].Time
+                    : usable && EndsAtEndOfData(row, point.T) ? edges[ii].Time + kEndOfDataRegion : row.Late;
+
                 bool counts = point == null ? !good : good ? point.IsGood : point.IsBad;
                 width += end - edges[ii].Time;
 
@@ -1116,6 +1233,10 @@ namespace Opc.Ua.Server.Tests.Part13
             public bool ValueOpen { get; set; }
             public bool CodeOpen { get; set; }
             public bool BitsOpen { get; set; }
+
+            /// <summary>Open fields that a constraint still checks completely.</summary>
+            public OpenFields ConstrainedFields { get; set; }
+
             public List<Func<Result, Expectation, bool>> Constraints { get; } = new List<Func<Result, Expectation, bool>>();
 
             /// <summary>Sets aggregate bits (with the DataValue info type).</summary>
@@ -1139,6 +1260,38 @@ namespace Opc.Ua.Server.Tests.Part13
                 Code = kNoData;
                 Type = "Null";
                 Value = "null";
+            }
+
+            /// <summary>The fields that are not compared, or only partly.</summary>
+            public OpenFields GetOpenFields()
+            {
+                OpenFields open = OpenFields.None;
+
+                if (CodeOpen)
+                {
+                    open |= OpenFields.Code;
+                }
+
+                if (TypeOpen)
+                {
+                    open |= OpenFields.Type;
+                }
+
+                if (ValueOpen && (ConstrainedFields & OpenFields.Value) == 0)
+                {
+                    open |= OpenFields.Value;
+                }
+
+                if (BitsOpen)
+                {
+                    open |= OpenFields.Bits;
+                }
+                else if (IgnoredBits != 0)
+                {
+                    open |= OpenFields.SomeBits;
+                }
+
+                return open;
             }
 
             public List<string> Compare(Result actual)

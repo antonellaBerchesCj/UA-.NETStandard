@@ -184,31 +184,30 @@ namespace Opc.Ua.Server
                 return GetNoDataValue(slice);
             }
 
-            // get the regions. TimeAverage2 and Total2 leave all non-Good data out of the value, also
-            // Uncertain data with TreatUncertainAsBad = False (Part 13 §5.4.3.7; Tables 55, 57: an
-            // Uncertain bound is treated like any other Uncertain or non-Good value). The StatusCode
-            // still follows §5.4.3.2.1 with the configured TreatUncertainAsBad, so it is calculated
-            // from the regions of the configured rules.
+            // get the regions. TimeAverage2 and Total2 leave the non-Good data out of the value
+            // (Part 13 §5.4.3.7). An Uncertain value or bound is non-Good only with
+            // TreatUncertainAsBad = True; with False it is included with the Good data, for the value
+            // and for the StatusCode (§5.4.3.2.1; Tables 55, 57: "Treated as any other Uncertain
+            // value"), as the WG decided for Annex A Historian1 and Historian2 in Mantis 6187, 6188,
+            // 6190 and 6192, and as 1.5.378 did. The value and the StatusCode use the same regions,
+            // so they are built once per interval.
             List<SubRegion> regions = GetRegionsInValueSet(values, !useSimpleBounds, Stepped);
-            List<SubRegion> valueRegions = useSimpleBounds
-                ? GetRegionsInValueSet(values, false, Stepped, true)
-                : regions;
 
             double total = 0;
             double totalDuration = 0;
             bool nonGoodRegionsExists = false;
 
-            for (int ii = 0; ii < valueRegions.Count; ii++)
+            for (int ii = 0; ii < regions.Count; ii++)
             {
-                double duration = valueRegions[ii].Duration / 1000.0;
+                double duration = regions[ii].Duration / 1000.0;
 
-                if (StatusCode.IsNotBad(valueRegions[ii].StatusCode))
+                if (StatusCode.IsNotBad(regions[ii].StatusCode))
                 {
-                    total += (valueRegions[ii].StartValue + valueRegions[ii].EndValue) * duration / 2;
+                    total += (regions[ii].StartValue + regions[ii].EndValue) * duration / 2;
                     totalDuration += duration;
                 }
 
-                if (StatusCode.IsNotGood(valueRegions[ii].StatusCode))
+                if (StatusCode.IsNotGood(regions[ii].StatusCode))
                 {
                     nonGoodRegionsExists = true;
                 }
@@ -220,13 +219,14 @@ namespace Opc.Ua.Server
                 // Part 13 §5.4.3.7, §5.4.3.9: with Simple Bounding Values the non-Good data is
                 // omitted; when the interval holds only such data the result is not Bad_NoData
                 // (there is data in the interval, §5.4.3.2.1) but the PercentTime status, i.e. Bad.
-                // Only non-Bad data that was omitted (an Uncertain value or bound; Tables 55, 57:
-                // "Bound Uncertain: Treated as any other Uncertain value in the interval") gives Bad;
+                // Only non-Bad data that was omitted (an Uncertain value or bound with
+                // TreatUncertainAsBad = True; Tables 55, 57: "Bound Uncertain: Treated as any other
+                // Uncertain value in the interval") gives Bad;
                 // an interval that holds only Bad raw values or Bad_NoData bounds has no usable data
                 // and stays Bad_NoData (Annex A Historian1 [12:00:40, 12:00:45)).
                 // Without Good data no value can be calculated, so the result is Bad whatever the
                 // PercentTime status of the regions would be.
-                if (useSimpleBounds && valueRegions.Exists(region =>
+                if (useSimpleBounds && regions.Exists(region =>
                     region.Duration > 0 &&
                     region.DataPoint != null &&
                     StatusCode.IsNotBad(region.DataPoint.StatusCode)))

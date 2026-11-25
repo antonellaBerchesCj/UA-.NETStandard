@@ -29,6 +29,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace Opc.Ua.Server
 {
@@ -128,6 +129,7 @@ namespace Opc.Ua.Server
             }
 
             double startValue = double.NaN;
+            DataValue startRaw = null;
             TypeInfo originalType = null;
             bool badDataSkipped = false;
 
@@ -142,6 +144,7 @@ namespace Opc.Ua.Server
                     try
                     {
                         startValue = CastToDouble(start);
+                        startRaw = start;
                         originalType = start.WrappedValue.TypeInfo;
                         break;
                     }
@@ -155,6 +158,7 @@ namespace Opc.Ua.Server
             }
 
             double endValue = double.NaN;
+            DataValue endRaw = null;
 
             for (int ii = values.Count - 1; ii >= 0; ii--)
             {
@@ -166,6 +170,7 @@ namespace Opc.Ua.Server
                     try
                     {
                         endValue = CastToDouble(end);
+                        endRaw = end;
                         break;
                     }
                     catch (Exception)
@@ -199,10 +204,14 @@ namespace Opc.Ua.Server
 
             value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
 
-            // calculate delta.
-            double delta = endValue - startValue;
+            // calculate delta: "the difference between the earliest and latest Good raw values"
+            // (§5.4.3.27), in their data type (Table 75). Integer raw values are subtracted exactly.
+            decimal? exactStart = ToExactInteger(startRaw, originalType, false);
+            decimal? exactEnd = ToExactInteger(endRaw, originalType, false);
 
-            value.WrappedValue = CreateDeltaValue(delta, originalType);
+            value.WrappedValue = exactStart.HasValue && exactEnd.HasValue
+                ? CreateIntegerDelta(exactEnd.Value - exactStart.Value, originalType)
+                : CreateDeltaValue(endValue - startValue, startValue, endValue, originalType);
 
             // return result.
             return value;
@@ -312,12 +321,17 @@ namespace Opc.Ua.Server
                 return null;
             }
 
-            // first real raw value (jump over the BadBoundNotFound placeholders with Value = null)
+            // first real raw value (jump over the BadBoundNotFound placeholders with Value = null).
+            // An array sample cannot be interpolated, so its type is not the type of an
+            // interpolated bound; casting a scalar to it would throw out of GetProcessedValue.
             foreach (DataValue dv in node.List)
             {
-                if (dv.Value != null && StatusCode.IsNotBad(dv.StatusCode))
+                TypeInfo typeInfo = dv.WrappedValue.TypeInfo;
+
+                if (dv.Value != null && StatusCode.IsNotBad(dv.StatusCode) &&
+                    (typeInfo == null || typeInfo.ValueRank < 0))
                 {
-                    return dv.WrappedValue.TypeInfo;
+                    return typeInfo;
                 }
             }
 
@@ -382,34 +396,157 @@ namespace Opc.Ua.Server
 
             TypeInfo originalType = RawDataType ?? start.WrappedValue.TypeInfo;
 
-            // the bounds are values of the source data type (StartBound and EndBound, Table 50).
-            double delta =
-                RoundToSourceType(endValue, originalType) -
-                RoundToSourceType(startValue, originalType);
+            // the bounds are values of the source data type (StartBound and EndBound, Table 50): a
+            // raw bound is used as it is, an interpolated one is rounded to that type. Integer
+            // bounds are subtracted exactly.
+            decimal? exactStart = ToExactInteger(start, originalType, true);
+            decimal? exactEnd = ToExactInteger(end, originalType, true);
 
-            value.WrappedValue = CreateDeltaValue(delta, originalType);
+            if (exactStart.HasValue && exactEnd.HasValue)
+            {
+                value.WrappedValue = CreateIntegerDelta(exactEnd.Value - exactStart.Value, originalType);
+            }
+            else
+            {
+                double delta =
+                    RoundToSourceType(endValue, originalType) -
+                    RoundToSourceType(startValue, originalType);
+
+                value.WrappedValue = CreateDeltaValue(delta, startValue, endValue, originalType);
+            }
 
             // return result.
             return value;
         }
 
         /// <summary>
-        /// Returns the Delta/DeltaBounds result in the data type of the raw values (Part 13
-        /// Table 50). A delta that does not fit into that type cannot be converted, which
-        /// GetProcessedValue reports as Bad_AggregateInvalidInputs (Table 45).
+        /// Returns the Delta/DeltaBounds result of non-integer values in the data type of the raw
+        /// values (Part 13 Tables 75, 78: "Same as Source"). A delta that does not fit into that
+        /// type cannot be represented, which GetProcessedValue reports as Bad_AggregateInvalidInputs
+        /// (Table 45): also a delta of two finite Float or Double values that overflows to
+        /// infinity, which is not their difference. An infinite raw value keeps the infinite result.
         /// </summary>
-        private static Variant CreateDeltaValue(double delta, TypeInfo originalType)
+        /// <exception cref="OverflowException">The delta does not fit into the data type.</exception>
+        private static Variant CreateDeltaValue(double delta, double startValue, double endValue, TypeInfo originalType)
         {
+            bool finiteValues = !double.IsInfinity(startValue) && !double.IsInfinity(endValue);
+
+            if (finiteValues && double.IsInfinity(delta))
+            {
+                throw new OverflowException("The delta does not fit into the data type of the raw values.");
+            }
+
             if (originalType != null && originalType.BuiltInType != BuiltInType.Double)
             {
                 object delta2 = TypeInfo.Cast(
                     delta,
                     TypeInfo.Scalars.Double,
                     originalType.BuiltInType);
+
+                if (finiteValues && delta2 is float single && float.IsInfinity(single))
+                {
+                    throw new OverflowException("The delta does not fit into the data type of the raw values.");
+                }
+
                 return new Variant(delta2, originalType);
             }
 
             return new Variant(delta, TypeInfo.Scalars.Double);
+        }
+
+        /// <summary>
+        /// Returns the value as an exact integer if the source data type is an integer type: an
+        /// integer value as it is and, if <paramref name="roundOtherValues"/> is set, another
+        /// numeric value (an interpolated Double bound) rounded to the source type as
+        /// <see cref="AggregateCalculator.RoundToSourceType"/> rounds it. A Double cannot hold every
+        /// Int64 or UInt64 value, so integer deltas are not calculated with Doubles. Null if the
+        /// source type or the value is not an integer.
+        /// </summary>
+        /// <exception cref="OverflowException">A rounded value does not fit into the source type.</exception>
+        private static decimal? ToExactInteger(DataValue value, TypeInfo sourceType, bool roundOtherValues)
+        {
+            if (value == null ||
+                sourceType == null ||
+                sourceType.ValueRank >= 0 ||
+                !IsIntegerType(sourceType.BuiltInType))
+            {
+                return null;
+            }
+
+            TypeInfo typeInfo = value.WrappedValue.TypeInfo;
+
+            if (typeInfo != null && typeInfo.ValueRank < 0 && IsIntegerType(typeInfo.BuiltInType))
+            {
+                return Convert.ToDecimal(value.Value, CultureInfo.InvariantCulture);
+            }
+
+            if (!roundOtherValues)
+            {
+                return null;
+            }
+
+            object rounded = TypeInfo.Cast(CastToDouble(value), TypeInfo.Scalars.Double, sourceType.BuiltInType);
+            return Convert.ToDecimal(rounded, CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Returns an exact integer delta in the integer source data type (Tables 75, 78). A delta
+        /// that type cannot hold, for example a decrease of an unsigned value, throws
+        /// <see cref="OverflowException"/>, which GetProcessedValue reports as
+        /// Bad_AggregateInvalidInputs (Table 45).
+        /// </summary>
+        /// <exception cref="OverflowException">The delta does not fit into the data type.</exception>
+        private static Variant CreateIntegerDelta(decimal delta, TypeInfo originalType)
+        {
+            object result;
+
+            switch (originalType.BuiltInType)
+            {
+                case BuiltInType.SByte:
+                    result = (sbyte)delta;
+                    break;
+                case BuiltInType.Byte:
+                    result = (byte)delta;
+                    break;
+                case BuiltInType.Int16:
+                    result = (short)delta;
+                    break;
+                case BuiltInType.UInt16:
+                    result = (ushort)delta;
+                    break;
+                case BuiltInType.Int32:
+                    result = (int)delta;
+                    break;
+                case BuiltInType.UInt32:
+                    result = (uint)delta;
+                    break;
+                case BuiltInType.Int64:
+                    result = (long)delta;
+                    break;
+                default:
+                    result = (ulong)delta;
+                    break;
+            }
+
+            return new Variant(result, originalType);
+        }
+
+        private static bool IsIntegerType(BuiltInType type)
+        {
+            switch (type)
+            {
+                case BuiltInType.SByte:
+                case BuiltInType.Byte:
+                case BuiltInType.Int16:
+                case BuiltInType.UInt16:
+                case BuiltInType.Int32:
+                case BuiltInType.UInt32:
+                case BuiltInType.Int64:
+                case BuiltInType.UInt64:
+                    return true;
+                default:
+                    return false;
+            }
         }
     }
 }

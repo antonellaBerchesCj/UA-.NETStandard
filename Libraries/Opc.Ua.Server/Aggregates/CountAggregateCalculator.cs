@@ -150,9 +150,10 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculates the AnnotationCount aggregate for the timeslice: the number of Annotations in
         /// the interval (Part 13 §5.4.3.20), which the history layer passes to
-        /// <see cref="AggregateCalculator.QueueAnnotation"/>. Raw values are not counted; they only
+        /// <see cref="AggregateCalculator.QueueAnnotations"/>. Raw values are not counted; they only
         /// decide whether the interval is before the start or after the end of data, which is
-        /// Bad_NoData (Table 68).
+        /// Bad_NoData (Table 68). If no Annotations were supplied, the calculator returns
+        /// Bad_AggregateNotSupported before this is called.
         /// </summary>
         protected DataValue ComputeAnnotationCount(TimeSlice slice)
         {
@@ -343,15 +344,16 @@ namespace Opc.Ua.Server
                 return GetNoDataValue(slice);
             }
 
-            // Part 13 §5.4.3.24 uses the non-Bad values. The definition says nothing about Uncertain
-            // values in the interval, so §4.2.1.2 applies: with TreatUncertainAsBad = True an
-            // Uncertain value is Bad and is not counted (IsGood). The previous value is the bound
-            // (Table 72: a non-Bad value prior to the interval), and TreatUncertainAsBad does not
-            // apply to bounds (Mantis 11462), so it is the early bound, also when it is Uncertain.
+            // Part 13 §5.4.3.24 compares "the earliest non-Bad value in the interval to the previous
+            // non-Bad value". The definition says nothing about Uncertain values, so §4.2.1.2 applies
+            // to both: with TreatUncertainAsBad = True an Uncertain value is Bad, it is not counted
+            // and it is not the previous value either (IsGood). Choosing both the same way keeps the
+            // count independent of where the interval boundaries fall, as Annex A Historian2 to 4
+            // [12:01:20, 12:01:36) shows (3: the previous value is the Good 60, not the Uncertain 70).
             // The first usable value is a transition when no previous value exists.
-            LinkedListNode<DataValue> previousValue = slice.EarlyBound;
+            DataValue previousValue = GetLastUsableValueBefore(slice);
             bool hasLastValue = previousValue != null;
-            object lastValue = previousValue?.Value.Value;
+            object lastValue = previousValue?.Value;
 
             // count the transitions.
             int count = 0;

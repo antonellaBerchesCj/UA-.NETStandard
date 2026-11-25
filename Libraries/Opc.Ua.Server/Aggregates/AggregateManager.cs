@@ -256,9 +256,22 @@ namespace Opc.Ua.Server
                 return true;
             }
 
-            BuiltInType builtInType = typeTree != null
-                ? TypeInfo.GetBuiltInType(dataTypeId, typeTree)
-                : TypeInfo.GetBuiltInType(dataTypeId);
+            BuiltInType builtInType;
+
+            // DiagnosticInfo is not numeric. TypeInfo.GetBuiltInType passes over it when it walks
+            // the type tree and returns the built-in type of its supertype BaseDataType, which would
+            // let the values decide, so it is found here.
+            if (dataTypeId == DataTypeIds.DiagnosticInfo ||
+                (typeTree != null && typeTree.IsTypeOf(dataTypeId, DataTypeIds.DiagnosticInfo)))
+            {
+                builtInType = BuiltInType.DiagnosticInfo;
+            }
+            else
+            {
+                builtInType = typeTree != null
+                    ? TypeInfo.GetBuiltInType(dataTypeId, typeTree)
+                    : TypeInfo.GetBuiltInType(dataTypeId);
+            }
 
             // BaseDataType or an unknown type: the values decide.
             if (builtInType is BuiltInType.Variant or BuiltInType.Null)

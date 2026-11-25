@@ -38,6 +38,17 @@ namespace TestData
                 return StatusCodes.BadInvalidArgument;
             }
 
+            // Part 13 §5.4.2.2 (Table 49) and Part 11 §6.5.4.2 define the intervals only for a
+            // ProcessingInterval of 0 or more. A negative or NaN ProcessingInterval has no
+            // intervals, so, as for StartTime = EndTime, there is no meaningful way to interpret the
+            // request; without this check the calculator never completes and the outputs grow
+            // until the heap limit.
+            if (double.IsNaN(details.ProcessingInterval) || details.ProcessingInterval < 0)
+            {
+                result.StatusCode = StatusCodes.BadInvalidArgument;
+                return StatusCodes.BadInvalidArgument;
+            }
+
             ProcessedHistoryContinuationState state = null;
             if (nodeToRead.ContinuationPoint != null &&
                 nodeToRead.ContinuationPoint.Length > 0)
@@ -142,13 +153,15 @@ namespace TestData
             }
 
             // AnnotationCount counts the Annotations of the variable (Part 13 §5.4.3.20); the raw
-            // values decide where the data starts and ends (Table 68).
-            if (annotationTimes != null && calculator is AggregateCalculator aggregateCalculator)
+            // values decide where the data starts and ends (Table 68). The Annotations are passed
+            // also when there are none, so that AnnotationCount counts 0 instead of returning
+            // Bad_AggregateNotSupported, and before the raw values are processed. The other
+            // aggregates ignore Annotations, so they are not passed to them.
+            if (annotationTimes != null &&
+                aggregateId == Opc.Ua.ObjectIds.AggregateFunction_AnnotationCount &&
+                calculator is AggregateCalculator aggregateCalculator)
             {
-                foreach (DateTime timestamp in annotationTimes)
-                {
-                    aggregateCalculator.QueueAnnotation(timestamp);
-                }
+                aggregateCalculator.QueueAnnotations(annotationTimes);
             }
 
             bool isForward = details.StartTime < details.EndTime;
@@ -157,6 +170,14 @@ namespace TestData
                 !isForward,
                 false,
                 out int position);
+
+            // The calculator works on SourceTimestamp, but the raw source is positioned by
+            // ServerTimestamp. The leading bound is the last value at or before StartTime (forward),
+            // or the first value at or after it (backward), by SourceTimestamp.
+            if (value != null)
+            {
+                value = MoveToLeadingBound(source, value, details.StartTime, isForward, ref position);
+            }
 
             // If the leading bound does not exist, begin with the first value
             // in the requested direction.
@@ -181,9 +202,11 @@ namespace TestData
                     return StatusCodes.BadTooManyOperations;
                 }
 
+                // the read ends with the first value beyond EndTime by SourceTimestamp (the
+                // trailing bound), as the calculator sees it.
                 bool passedEnd = isForward
-                    ? value.ServerTimestamp > details.EndTime
-                    : value.ServerTimestamp < details.EndTime;
+                    ? value.SourceTimestamp > details.EndTime
+                    : value.SourceTimestamp < details.EndTime;
                 if (passedEnd)
                 {
                     break;
@@ -200,6 +223,35 @@ namespace TestData
             return outputs.Count > MaxBufferedOutputs
                 ? StatusCodes.BadTooManyOperations
                 : ServiceResult.Good;
+        }
+
+        /// <summary>
+        /// Steps against the read direction while the value lies inside the first interval by
+        /// SourceTimestamp (after StartTime forward, before it backward), so that the calculator gets
+        /// the leading bound. Stops at the first or last value of the source.
+        /// </summary>
+        private static DataValue MoveToLeadingBound(
+            IHistoryDataSource source,
+            DataValue value,
+            DateTime startTime,
+            bool isForward,
+            ref int position)
+        {
+            while (isForward ? value.SourceTimestamp > startTime : value.SourceTimestamp < startTime)
+            {
+                int current = position;
+                DataValue outer = source.NextRaw(value.ServerTimestamp, !isForward, false, ref position);
+
+                if (outer == null)
+                {
+                    position = current;
+                    break;
+                }
+
+                value = outer;
+            }
+
+            return value;
         }
 
         private static AggregateConfiguration ResolveConfiguration(

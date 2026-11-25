@@ -326,8 +326,13 @@ namespace Opc.Ua.Server
             // Double), else any raw value of the variable (an interval holding only bounds).
             TypeInfo rawOriginalType = GetSourceDataType(values);
 
-            // Minimum2/Maximum2/Range2 return the source data type (Table 50): an interpolated
-            // bound is converted to that type before the extremes are selected.
+            // Minimum2/Maximum2/Range2 return the source data type (Table 50; Tables 63, 64: "Same as
+            // Source"): a calculated bound (an interpolated Double) is converted to that type before
+            // the extremes are selected (Mantis 11494, 11518). A raw value is compared and returned as
+            // it is (Tables 63, 64: Raw "If a raw value is the Minimum"), so a raw value of another
+            // numeric type, or one that does not survive the conversion, is not changed or refused.
+            bool minimumFromBound = false;
+            bool maximumFromBound = false;
 
             bool duplicatesMinimumsExist = false;
             bool duplicatesMaximumsExist = false;
@@ -355,7 +360,14 @@ namespace Opc.Ua.Server
                     continue;
                 }
 
-                currentValue = RoundToSourceType(currentValue, rawOriginalType);
+                bool calculatedBound = (values[ii].StatusCode.AggregateBits & AggregateBits.Interpolated) != 0 &&
+                    rawOriginalType != null &&
+                    values[ii].WrappedValue.TypeInfo?.BuiltInType != rawOriginalType.BuiltInType;
+
+                if (calculatedBound)
+                {
+                    currentValue = RoundToSourceType(currentValue, rawOriginalType);
+                }
 
                 // skip endpoint if stepped.
                 if (currentTime == slice.EndTime && Stepped)
@@ -370,6 +382,7 @@ namespace Opc.Ua.Server
                     minimumGoodTimestamp = currentTime;
                     minimumGoodStatusCode = currentStatus;
                     minimumOriginalType = values[ii].WrappedValue.TypeInfo;
+                    minimumFromBound = calculatedBound;
                     duplicatesMinimumsExist = false;
                     goodValueExists = true;
                 }
@@ -386,6 +399,7 @@ namespace Opc.Ua.Server
                     maximumGoodTimestamp = currentTime;
                     maximumGoodStatusCode = currentStatus;
                     maximumOriginalType = values[ii].WrappedValue.TypeInfo;
+                    maximumFromBound = calculatedBound;
                     duplicatesMaximumsExist = false;
                     goodValueExists = true;
                 }
@@ -415,6 +429,7 @@ namespace Opc.Ua.Server
             DateTime processedTimestamp = DateTime.MinValue;
             StatusCode processedStatusCode = StatusCodes.Good;
             bool duplicatesExist = false;
+            bool processedFromBound = false;
 
             if (valueType == 1)
             {
@@ -422,6 +437,7 @@ namespace Opc.Ua.Server
                 processedTimestamp = minimumGoodTimestamp;
                 processedStatusCode = minimumGoodStatusCode;
                 processedType = minimumOriginalType;
+                processedFromBound = minimumFromBound;
                 duplicatesExist = duplicatesMinimumsExist;
             }
             else if (valueType == 2)
@@ -430,6 +446,7 @@ namespace Opc.Ua.Server
                 processedTimestamp = maximumGoodTimestamp;
                 processedStatusCode = maximumGoodStatusCode;
                 processedType = maximumOriginalType;
+                processedFromBound = maximumFromBound;
                 duplicatesExist = duplicatesMaximumsExist;
             }
             else if (valueType == 3)
@@ -459,9 +476,9 @@ namespace Opc.Ua.Server
                     statusCode.AggregateBits | AggregateBits.MultipleValues);
             }
 
-            // restore the original source type when Min2/Max2 selects an interpolated bound of type Double.
-            if (valueType != 3 && (processedType == null || processedType.BuiltInType == BuiltInType.Double) &&
-                rawOriginalType != null)
+            // restore the source type when Min2/Max2 selects a calculated bound; a raw value keeps its
+            // own type.
+            if (valueType != 3 && (processedType == null || processedFromBound) && rawOriginalType != null)
             {
                 processedType = rawOriginalType;
             }

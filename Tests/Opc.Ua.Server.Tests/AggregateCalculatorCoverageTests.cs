@@ -46,6 +46,8 @@ namespace Opc.Ua.Server.Tests
     [Parallelizable]
     public class AggregateCalculatorCoverageTests
     {
+        private static readonly int[] s_arraySample = [1, 2];
+
         private ITelemetryContext m_telemetry;
 
         [SetUp]
@@ -181,6 +183,67 @@ namespace Opc.Ua.Server.Tests
             Assert.That(AggregateCalculator.SlopedInterpolate(timestamp, bound, null).StatusCode.CodeBits, Is.EqualTo(StatusCodes.BadTypeMismatch));
         }
 
+        /// <summary>
+        /// The calculators report a data conversion error as Bad_AggregateInvalidInputs (Part 13 Table
+        /// 45), through the SlopedInterpolate overload with useOriginalType. The 1.5.378 overload keeps
+        /// Bad_TypeMismatch for compatibility.
+        /// </summary>
+        [Test]
+        public void SlopedInterpolateForTheCalculatorsReportsAConversionErrorAsInvalidInputs()
+        {
+            var timestamp = new DateTime(2024, 1, 1, 0, 0, 5);
+            var earlyTime = new DateTime(2024, 1, 1, 0, 0, 0);
+            var lateTime = new DateTime(2024, 1, 1, 0, 0, 10);
+            var early = new DataValue(new Variant("a"), StatusCodes.Good, earlyTime, earlyTime);
+            var late = new DataValue(new Variant("b"), StatusCodes.Good, lateTime, lateTime);
+
+            Assert.That(
+                AggregateCalculator.SlopedInterpolate(timestamp, early, late, true).StatusCode.Code,
+                Is.EqualTo(StatusCodes.BadAggregateInvalidInputs));
+            Assert.That(
+                AggregateCalculator.SlopedInterpolate(timestamp, early, late, false).StatusCode.Code,
+                Is.EqualTo(StatusCodes.BadAggregateInvalidInputs));
+            Assert.That(
+                AggregateCalculator.SlopedInterpolate(timestamp, early, late).StatusCode.Code,
+                Is.EqualTo(StatusCodes.BadTypeMismatch));
+        }
+
+        /// <summary>
+        /// An interpolated bound that cannot be converted back to the source data type is an invalid
+        /// input (Part 13 Table 45), not Bad_TypeMismatch: two UInt64.MaxValue samples interpolate to
+        /// 2^64 as a Double, which does not fit a UInt64.
+        /// </summary>
+        [Test]
+        public void InterpolativeReportsABoundThatCannotBeConvertedBackAsInvalidInputs()
+        {
+            var start = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                ObjectIds.AggregateFunction_Interpolative,
+                start.AddSeconds(5),
+                start.AddSeconds(15),
+                10000,
+                false,
+                new AggregateConfiguration
+                {
+                    TreatUncertainAsBad = false,
+                    PercentDataBad = 100,
+                    PercentDataGood = 100,
+                    UseSlopedExtrapolation = false
+                },
+                m_telemetry);
+
+            foreach (int seconds in new[] { 0, 10, 20 })
+            {
+                DateTime timestamp = start.AddSeconds(seconds);
+                calculator.QueueRawValue(new DataValue(new Variant(ulong.MaxValue), StatusCodes.Good, timestamp, timestamp));
+            }
+
+            DataValue result = calculator.GetProcessedValue(true);
+
+            Assert.That(result.StatusCode.Code, Is.EqualTo(StatusCodes.BadAggregateInvalidInputs));
+            Assert.That(result.Value, Is.Null);
+        }
+
         [Test]
         public void SlopedInterpolateConvertsIntegersWithTypeInfoCast()
         {
@@ -252,6 +315,125 @@ namespace Opc.Ua.Server.Tests
 
             Assert.That(result.WrappedValue.ConvertToDouble().GetDouble(), Is.EqualTo(expected).Within(1e-9));
             Assert.That(result.StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good));
+        }
+
+        /// <summary>
+        /// Part 13 §5.4.2.2, Table 49: a ProcessingInterval of at least the range is one interval.
+        /// +Infinity and 1e300 are too long for a DateTime, so the slice end could not be calculated
+        /// and GetProcessedValue threw an ArgumentOutOfRangeException. They give the same single
+        /// result as a finite interval longer than the range, in both directions.
+        /// Data: 10, 20, 30 at 0, 10 and 20 s; request [0 s, 30 s).
+        /// </summary>
+        [TestCase(double.PositiveInfinity, false)]
+        [TestCase(double.PositiveInfinity, true)]
+        [TestCase(1e300, false)]
+        [TestCase(1e300, true)]
+        public void AnIntervalTooLongForADateTimeIsOneInterval(double processingInterval, bool reverse)
+        {
+            List<DataValue> expected = ComputeAll("Average", 1e9, reverse);
+            List<DataValue> actual = ComputeAll("Average", processingInterval, reverse);
+
+            Assert.That(expected, Has.Count.EqualTo(1), "a finite interval longer than the range is one interval");
+            Assert.That(actual, Has.Count.EqualTo(1));
+            Assert.That(actual[0].Value, Is.EqualTo(expected[0].Value));
+            Assert.That(actual[0].StatusCode, Is.EqualTo(expected[0].StatusCode));
+            Assert.That(actual[0].SourceTimestamp, Is.EqualTo(expected[0].SourceTimestamp));
+        }
+
+        /// <summary>
+        /// All results of a request [0 s, 30 s) (or backward) over 10, 20, 30 at 0, 10 and 20 s.
+        /// </summary>
+        private List<DataValue> ComputeAll(string aggregateName, double processingInterval, bool reverse)
+        {
+            var start = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                Aggregators.GetIdForStandardAggregate(new QualifiedName(aggregateName)),
+                reverse ? start.AddSeconds(30) : start,
+                reverse ? start : start.AddSeconds(30),
+                processingInterval,
+                false,
+                new AggregateConfiguration
+                {
+                    TreatUncertainAsBad = false,
+                    PercentDataBad = 100,
+                    PercentDataGood = 100,
+                    UseSlopedExtrapolation = false
+                },
+                m_telemetry);
+
+            for (int index = 0; index < 3; index++)
+            {
+                int seconds = (reverse ? 2 - index : index) * 10;
+                DateTime timestamp = start.AddSeconds(seconds);
+                calculator.QueueRawValue(new DataValue(new Variant(10.0 + seconds), StatusCodes.Good, timestamp, timestamp));
+            }
+
+            var results = new List<DataValue>();
+
+            // at most a few intervals are expected; the limit keeps a failing case from looping.
+            while (results.Count < 10 && calculator.TryGetProcessedValue(true, out DataValue result))
+            {
+                results.Add(result);
+            }
+
+            return results;
+        }
+
+        /// <summary>
+        /// An array sample (a variable whose ValueRank allows scalars and arrays) is not the type of
+        /// an interpolated bound. StartBound, EndBound and DeltaBounds cast their bounds to the type
+        /// of the first raw value, here Int32[], which threw a ServiceResultException out of
+        /// GetProcessedValue for every interval; a monitored item with an AggregateFilter calls it on
+        /// every Write and Publish. The intervals whose bounds come from the Int32 scalars return
+        /// them as Int32. The interval whose start bound comes from the array is Bad: Bad_NoData for
+        /// StartBound (the array cannot be interpolated) and Bad_AggregateInvalidInputs for
+        /// DeltaBounds (Table 50: Numeric). Data: Int32[] {1, 2} at 0 s, then Int32 10, 20, 30, 40
+        /// and 50 at 10 to 50 s; four intervals of 10 s from 5 s.
+        /// </summary>
+        [TestCase("StartBound", StatusCodes.BadNoData, new[] { 0, 15, 25, 35 })]
+        [TestCase("EndBound", StatusCodes.Good, new[] { 15, 25, 35, 45 })]
+        [TestCase("DeltaBounds", StatusCodes.BadAggregateInvalidInputs, new[] { 0, 10, 10, 10 })]
+        public void ArraySampleDoesNotBreakTheBoundsOfLaterIntervals(string aggregateName, uint firstCode, int[] expected)
+        {
+            var start = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                Aggregators.GetIdForStandardAggregate(new QualifiedName(aggregateName)),
+                start.AddSeconds(5),
+                start.AddSeconds(45),
+                10000,
+                false,
+                new AggregateConfiguration
+                {
+                    TreatUncertainAsBad = false,
+                    PercentDataBad = 100,
+                    PercentDataGood = 100,
+                    UseSlopedExtrapolation = false
+                },
+                m_telemetry);
+
+            Assert.That(calculator.QueueRawValue(new DataValue(new Variant(s_arraySample), StatusCodes.Good, start, start)), Is.True);
+
+            for (int seconds = 10; seconds <= 50; seconds += 10)
+            {
+                DateTime timestamp = start.AddSeconds(seconds);
+                Assert.That(calculator.QueueRawValue(new DataValue(new Variant(seconds), StatusCodes.Good, timestamp, timestamp)), Is.True);
+            }
+
+            for (int ii = 0; ii < expected.Length; ii++)
+            {
+                Assert.That(calculator.TryGetProcessedValue(true, out DataValue result), Is.True);
+
+                if (ii == 0 && StatusCode.IsBad(firstCode))
+                {
+                    Assert.That(result.StatusCode.CodeBits, Is.EqualTo(firstCode));
+                    continue;
+                }
+
+                Assert.That(StatusCode.IsGood(result.StatusCode), Is.True, $"interval {ii}: {result.StatusCode}");
+                Assert.That(result.WrappedValue.TypeInfo.BuiltInType, Is.EqualTo(BuiltInType.Int32));
+                Assert.That(result.WrappedValue.TypeInfo.ValueRank, Is.EqualTo(ValueRanks.Scalar));
+                Assert.That(result.Value, Is.EqualTo(expected[ii]));
+            }
         }
 
         [Test]

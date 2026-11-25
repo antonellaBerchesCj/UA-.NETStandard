@@ -227,7 +227,8 @@ namespace Opc.Ua.Server.Tests.Part13
 
         /// <summary>
         /// Runs the stack calculator for the table: forward [12:00:00, End) or backward
-        /// (StartTime = End, EndTime = 12:00:00).
+        /// (StartTime = End, EndTime = 12:00:00), with the Annotations of the data set (its Notes),
+        /// which only AnnotationCount uses.
         /// </summary>
         public static List<DataValue> Run(AnnexAExampleTable table, bool backward, DateTime baseDate)
         {
@@ -242,7 +243,8 @@ namespace Opc.Ua.Server.Tests.Part13
                 backward ? start : end,
                 table.Configuration.ProcessingInterval,
                 table.Configuration.Stepped,
-                table.Configuration.ToAggregateConfiguration());
+                table.Configuration.ToAggregateConfiguration(),
+                dataSet.AnnotationTimes(baseDate));
         }
 
         /// <summary>

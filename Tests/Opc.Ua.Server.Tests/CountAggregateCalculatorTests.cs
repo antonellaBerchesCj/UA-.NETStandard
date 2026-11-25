@@ -92,10 +92,16 @@ namespace Opc.Ua.Server.Tests
             List<DataValue> values,
             DateTime startTime,
             DateTime endTime,
-            double processingInterval)
+            double processingInterval,
+            IEnumerable<DateTime> annotations = null)
         {
             IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
                 aggregateId, startTime, endTime, processingInterval, false, m_configuration, m_telemetry);
+
+            if (annotations != null)
+            {
+                ((AggregateCalculator)calculator).QueueAnnotations(annotations);
+            }
 
             foreach (DataValue value in values)
             {
@@ -186,7 +192,8 @@ namespace Opc.Ua.Server.Tests
         }
 
         /// <summary>
-        /// AnnotationCount counts Annotations, not raw values (Part 13 §5.4.3.20); none were queued.
+        /// AnnotationCount counts Annotations, not raw values (Part 13 §5.4.3.20); the history has
+        /// none.
         /// </summary>
         [Test]
         public void AnnotationCountWithoutAnnotationsReturnsZero()
@@ -199,7 +206,7 @@ namespace Opc.Ua.Server.Tests
 
             DataValue result = ComputeAggregate(
                 ObjectIds.AggregateFunction_AnnotationCount,
-                dataValues, startTime, endTime, 12000);
+                dataValues, startTime, endTime, 12000, Array.Empty<DateTime>());
 
             Assert.That(result, Is.Not.Null);
             Assert.That(result.WrappedValue.IsNull, Is.False);
@@ -233,7 +240,7 @@ namespace Opc.Ua.Server.Tests
 
             DataValue annotationResult = ComputeAggregate(
                 ObjectIds.AggregateFunction_AnnotationCount,
-                dataValues, startTime, endTime, 12000);
+                dataValues, startTime, endTime, 12000, Array.Empty<DateTime>());
 
             DataValue countResult = ComputeAggregate(
                 ObjectIds.AggregateFunction_Count,
@@ -245,6 +252,124 @@ namespace Opc.Ua.Server.Tests
             int goodCount = (int)(double)countResult.WrappedValue.ConvertToDouble();
             Assert.That(annotationCount, Is.Zero);
             Assert.That(goodCount, Is.GreaterThan(0));
+        }
+
+        /// <summary>
+        /// A host that only queues raw values does not supply the Annotations, so the calculator
+        /// cannot count them: every interval is Bad_AggregateNotSupported without a value or
+        /// aggregate bits (OPC 10000-11 §6.5.4.2), also before the start of data, instead of a
+        /// Good 0.
+        /// </summary>
+        [Test]
+        public void AnnotationCountWithoutSuppliedAnnotationsIsAggregateNotSupported()
+        {
+            var startTime = new DateTime(2024, 1, 1, 0, 0, 0);
+            List<DataValue> dataValues = CreateDataValues(startTime.AddMilliseconds(4500), [10, 20, 30], 2000);
+
+            List<DataValue> results = ComputeAllResults(
+                ObjectIds.AggregateFunction_AnnotationCount,
+                dataValues, startTime, startTime.AddMilliseconds(12000), 4000);
+
+            Assert.That(results, Has.Count.EqualTo(3));
+
+            foreach (DataValue result in results)
+            {
+                Assert.That(result.StatusCode.Code, Is.EqualTo(StatusCodes.BadAggregateNotSupported), "no value, no aggregate bits");
+                Assert.That(result.WrappedValue.IsNull, Is.True);
+            }
+        }
+
+        /// <summary>
+        /// QueueAnnotations with an empty list supplies the Annotations: the interval before the start
+        /// of data is Bad_NoData, the others count 0 (Part 13 Table 68). Annotations queued one by one
+        /// with QueueAnnotation are supplied as well.
+        /// </summary>
+        [Test]
+        public void AnnotationCountWithSuppliedAnnotationsCountsThem()
+        {
+            var startTime = new DateTime(2024, 1, 1, 0, 0, 0);
+            List<DataValue> dataValues = CreateDataValues(startTime.AddMilliseconds(4500), [10, 20, 30], 2000);
+            DateTime endTime = startTime.AddMilliseconds(12000);
+
+            List<DataValue> none = ComputeAllResults(
+                ObjectIds.AggregateFunction_AnnotationCount,
+                dataValues, startTime, endTime, 4000, Array.Empty<DateTime>());
+
+            Assert.That(none, Has.Count.EqualTo(3));
+            Assert.That(none[0].StatusCode.CodeBits, Is.EqualTo(StatusCodes.BadNoData));
+            Assert.That(none[1].StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good));
+            Assert.That(none[1].WrappedValue.Value, Is.Zero);
+            Assert.That(none[2].StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good));
+            Assert.That(none[2].WrappedValue.Value, Is.Zero);
+
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                ObjectIds.AggregateFunction_AnnotationCount, startTime, endTime, 4000, false, m_configuration, m_telemetry);
+            ((AggregateCalculator)calculator).QueueAnnotation(startTime.AddMilliseconds(9000));
+
+            foreach (DataValue value in dataValues)
+            {
+                calculator.QueueRawValue(value);
+            }
+
+            var oneByOne = new List<DataValue>();
+
+            while (oneByOne.Count < 10 && calculator.TryGetProcessedValue(true, out DataValue result))
+            {
+                oneByOne.Add(result);
+            }
+
+            Assert.That(oneByOne, Has.Count.EqualTo(3));
+            Assert.That(oneByOne[1].WrappedValue.Value, Is.Zero);
+            Assert.That(oneByOne[2].StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good));
+            Assert.That(oneByOne[2].WrappedValue.Value, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void QueueAnnotationsRejectsNull()
+        {
+            var startTime = new DateTime(2024, 1, 1, 0, 0, 0);
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                ObjectIds.AggregateFunction_AnnotationCount, startTime, startTime.AddSeconds(10), 1000, false, m_configuration, m_telemetry);
+
+            Assert.That(() => ((AggregateCalculator)calculator).QueueAnnotations(null), Throws.ArgumentNullException);
+        }
+
+        /// <summary>
+        /// QueueAnnotations accepts any order: 100 Annotations every 100 ms from 0 s to 9.9 s, queued
+        /// newest first, and a second QueueAnnotations call with one more at 1 s. Raw values every 1 s
+        /// from 0 s to 10 s; intervals of 2 s: 20 Annotations each, 21 in [0 s, 2 s).
+        /// </summary>
+        [Test]
+        public void QueueAnnotationsAcceptsAnyOrder()
+        {
+            var startTime = new DateTime(2024, 1, 1, 0, 0, 0);
+            List<DataValue> dataValues = CreateDataValues(startTime, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 1000);
+            var annotations = new List<DateTime>();
+
+            for (int ii = 99; ii >= 0; ii--)
+            {
+                annotations.Add(startTime.AddMilliseconds(ii * 100));
+            }
+
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                ObjectIds.AggregateFunction_AnnotationCount, startTime, startTime.AddSeconds(10), 2000, false, m_configuration, m_telemetry);
+            ((AggregateCalculator)calculator).QueueAnnotations(annotations);
+            ((AggregateCalculator)calculator).QueueAnnotations([startTime.AddSeconds(1)]);
+
+            foreach (DataValue value in dataValues)
+            {
+                calculator.QueueRawValue(value);
+            }
+
+            var counts = new List<int>();
+
+            while (counts.Count < 10 && calculator.TryGetProcessedValue(true, out DataValue result))
+            {
+                Assert.That(result.StatusCode.CodeBits, Is.EqualTo(StatusCodes.Good));
+                counts.Add((int)result.Value);
+            }
+
+            Assert.That(counts, Is.EqualTo(new List<int> { 21, 20, 20, 20, 20 }));
         }
 
         [Test]
@@ -402,14 +527,16 @@ namespace Opc.Ua.Server.Tests
         }
 
         /// <summary>
-        /// NumberOfTransitions compares the first value with "a non-Bad value prior to the interval"
-        /// (Part 13 Table 72, Use Bounds), and TreatUncertainAsBad does not apply to bounds (WG
-        /// answer to Mantis 11462). The Uncertain 5 before the interval is the previous value
-        /// whatever TreatUncertainAsBad is, so the first value 5 is no transition (6: 1).
+        /// NumberOfTransitions compares "the earliest non-Bad value in the interval to the previous
+        /// non-Bad value" (Part 13 §5.4.3.24, Table 72). Both are chosen the same way (§4.2.1.2): with
+        /// TreatUncertainAsBad = False the Uncertain 5 before the interval is the previous value, so
+        /// the first value 5 is no transition (6: 1); with True it is Bad, there is no previous value
+        /// and the first value 5 is a transition (5, 6: 2), as Annex A Historian2 to 4 count.
         /// </summary>
-        [TestCase(true, 1)]
+        [TestCase(true, 2)]
         [TestCase(false, 1)]
-        public void NumberOfTransitionsUsesAnUncertainPreviousValueWhateverTreatUncertainAsBad(
+        [Category("Part13Interpretation")]
+        public void NumberOfTransitionsChoosesThePreviousValueLikeTheValuesInTheInterval(
             bool treatUncertainAsBad,
             int expected)
         {
@@ -431,6 +558,83 @@ namespace Opc.Ua.Server.Tests
 
             Assert.That(result.WrappedValue.TryGetValue(out int count), Is.True);
             Assert.That(count, Is.EqualTo(expected));
+        }
+
+        /// <summary>
+        /// The count of transitions does not depend on where the interval boundaries fall: the
+        /// intervals of 10 s add up to the single interval [0 s, 50 s). Data: Good 1 at 0 s, Uncertain
+        /// 2 at 10, 20 and 30 s, Good 1 at 40 s. With TreatUncertainAsBad = True the Uncertain values
+        /// are neither counted nor the previous value (1 in total: the first 1); the previous value of
+        /// [40 s, 50 s) is the Good 1 at 0 s, which the calculator has already deleted as no longer
+        /// needed for the bounds and so must remember. With False the Uncertain values are used
+        /// (1, 2 and 1 again: 3). An interval that holds only values counted as Bad is Bad without a
+        /// value (PercentValues) and adds no transition.
+        /// </summary>
+        [TestCase(true, 1)]
+        [TestCase(false, 3)]
+        [Category("Part13Interpretation")]
+        public void NumberOfTransitionsDoesNotDependOnTheIntervalBoundaries(bool treatUncertainAsBad, int expected)
+        {
+            var startTime = new DateTime(2024, 1, 1, 0, 0, 0);
+            List<DataValue> dataValues = CreateMixedStatusDataValues(
+                startTime,
+                [1, 2, 2, 2, 1],
+                [StatusCodes.Good, StatusCodes.Uncertain, StatusCodes.Uncertain, StatusCodes.Uncertain, StatusCodes.Good],
+                10000);
+            DateTime endTime = startTime.AddSeconds(50);
+            m_configuration.TreatUncertainAsBad = treatUncertainAsBad;
+
+            int whole = SumOfCounts(ComputeAllResults(ObjectIds.AggregateFunction_NumberOfTransitions, dataValues, startTime, endTime, 0));
+            int split = SumOfCounts(ComputeAllResults(ObjectIds.AggregateFunction_NumberOfTransitions, dataValues, startTime, endTime, 10000));
+
+            Assert.That(whole, Is.EqualTo(expected), "one interval");
+            Assert.That(split, Is.EqualTo(expected), "five intervals of 10 s");
+        }
+
+        private static int SumOfCounts(List<DataValue> results)
+        {
+            int sum = 0;
+
+            foreach (DataValue result in results)
+            {
+                if (result.WrappedValue.TryGetValue(out int count))
+                {
+                    sum += count;
+                }
+            }
+
+            return sum;
+        }
+
+        private List<DataValue> ComputeAllResults(
+            NodeId aggregateId,
+            List<DataValue> values,
+            DateTime startTime,
+            DateTime endTime,
+            double processingInterval,
+            IEnumerable<DateTime> annotations = null)
+        {
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                aggregateId, startTime, endTime, processingInterval, false, m_configuration, m_telemetry);
+
+            if (annotations != null)
+            {
+                ((AggregateCalculator)calculator).QueueAnnotations(annotations);
+            }
+
+            foreach (DataValue value in values)
+            {
+                calculator.QueueRawValue(value);
+            }
+
+            var results = new List<DataValue>();
+
+            while (results.Count < 100 && calculator.TryGetProcessedValue(true, out DataValue result))
+            {
+                results.Add(result);
+            }
+
+            return results;
         }
 
         [Test]
@@ -486,7 +690,7 @@ namespace Opc.Ua.Server.Tests
 
             DataValue result = ComputeAggregate(
                 ObjectIds.AggregateFunction_AnnotationCount,
-                dataValues, startTime, endTime, 8000);
+                dataValues, startTime, endTime, 8000, Array.Empty<DateTime>());
 
             Assert.That(result, Is.Not.Null);
             Assert.That(result.StatusCode.AggregateBits.HasFlag(AggregateBits.Calculated), Is.True);

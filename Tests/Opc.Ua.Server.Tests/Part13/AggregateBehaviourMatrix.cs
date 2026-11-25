@@ -364,6 +364,10 @@ namespace Opc.Ua.Server.Tests.Part13
                 configuration,
                 null);
 
+            // the matrix passes no Annotations (AnnotationCount, Part 13 §5.4.3.20). Annex A Historian1
+            // has some in its Notes; Part13AnnexATests counts them.
+            ((AggregateCalculator)calculator).QueueAnnotations(Array.Empty<DateTime>());
+
             IList<DataValue> raw = set.Raw;
 
             if (end < start)

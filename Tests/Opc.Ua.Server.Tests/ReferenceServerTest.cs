@@ -2006,6 +2006,28 @@ namespace Opc.Ua.Server.Tests
         }
 
         /// <summary>
+        /// Part 13 Table 50 with the server's own type tree: DiagnosticInfo is not numeric, so the
+        /// numeric and the digital aggregates are not supported for it, and the aggregates for all data
+        /// types are. In namespace 0 DiagnosticInfo is a subtype of BaseDataType, which alone would
+        /// let the values decide.
+        /// </summary>
+        [TestCase("Average", false)]
+        [TestCase("TimeAverage", false)]
+        [TestCase("NumberOfTransitions", false)]
+        [TestCase("Count", true)]
+        public void ReferenceTypeTreeRefusesNonNumericAggregatesForDiagnosticInfo(string aggregateName, bool supported)
+        {
+            TypeTable typeTree = m_server.CurrentInstance.TypeTree;
+            Assert.IsTrue(typeTree.IsKnown(DataTypeIds.DiagnosticInfo), "DiagnosticInfo is in the type tree");
+
+            Assert.AreEqual(supported, AggregateManager.IsSupportedForDataType(
+                Aggregators.GetIdForStandardAggregate(new QualifiedName(aggregateName)),
+                DataTypeIds.DiagnosticInfo,
+                ValueRanks.Scalar,
+                typeTree), aggregateName);
+        }
+
+        /// <summary>
         /// Part 13 Table 50: a numeric aggregate is not supported for a String or Boolean variable
         /// (Bad_AggregateNotSupported, Table 45); aggregates valid for those data types are read.
         /// </summary>
@@ -2135,6 +2157,212 @@ namespace Opc.Ua.Server.Tests
             {
                 Assert.AreEqual((uint)StatusCodes.BadAggregateNotSupported, response.Results[0].StatusCode.Code);
             }
+        }
+
+        /// <summary>
+        /// OPC 10000-4 Table 147: the AggregateFilterResult is the revised AggregateFilter, the one the
+        /// Server uses. A NaN ProcessingInterval is revised to at least the sampling interval (100 ms
+        /// requested), and the result says so instead of returning the requested NaN; a valid
+        /// ProcessingInterval and the start time are returned unchanged. The server returns the
+        /// AggregateFilterResult for ModifyMonitoredItems (CreateMonitoredItems returns it only for an
+        /// item it refuses), so the item is created with 1000 ms and modified to the tested interval.
+        /// </summary>
+        [TestCase(double.NaN)]
+        [TestCase(1000.0)]
+        public async Task ReferenceAggregateFilterResultReturnsTheRevisedFilterAsync(double processingInterval)
+        {
+            ushort namespaceIndex = (ushort)m_server.CurrentInstance.NamespaceUris.GetIndex(
+                Quickstarts.ReferenceServer.Namespaces.ReferenceServer);
+            CreateSubscriptionResponse subscription = await m_server.CreateSubscriptionAsync(
+                m_secureChannelContext,
+                m_requestHeader,
+                1000,
+                100,
+                10,
+                0,
+                true,
+                0,
+                CancellationToken.None).ConfigureAwait(false);
+            DateTime startTime = DateTime.UtcNow;
+            AggregateFilter Filter(double interval)
+            {
+                return new AggregateFilter
+                {
+                    StartTime = startTime,
+                    AggregateType = ObjectIds.AggregateFunction_Average,
+                    ProcessingInterval = interval,
+                    AggregateConfiguration = new AggregateConfiguration
+                    {
+                        UseServerCapabilitiesDefaults = true
+                    }
+                };
+            }
+
+            AggregateFilter filter = Filter(1000);
+            var itemsToCreate = new MonitoredItemCreateRequestCollection
+            {
+                new MonitoredItemCreateRequest
+                {
+                    ItemToMonitor = new ReadValueId
+                    {
+                        AttributeId = Attributes.Value,
+                        NodeId = new NodeId("Scalar_Static_Double", namespaceIndex)
+                    },
+                    MonitoringMode = MonitoringMode.Reporting,
+                    RequestedParameters = new MonitoringParameters
+                    {
+                        ClientHandle = 1,
+                        SamplingInterval = 100,
+                        Filter = new ExtensionObject(filter),
+                        DiscardOldest = true,
+                        QueueSize = 10
+                    }
+                }
+            };
+
+            CreateMonitoredItemsResponse response = await m_server.CreateMonitoredItemsAsync(
+                m_secureChannelContext,
+                m_requestHeader,
+                subscription.SubscriptionId,
+                TimestampsToReturn.Both,
+                itemsToCreate,
+                CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(StatusCode.IsGood(response.Results[0].StatusCode), response.Results[0].StatusCode.ToString());
+
+            var itemsToModify = new MonitoredItemModifyRequestCollection
+            {
+                new MonitoredItemModifyRequest
+                {
+                    MonitoredItemId = response.Results[0].MonitoredItemId,
+                    RequestedParameters = new MonitoringParameters
+                    {
+                        ClientHandle = 1,
+                        SamplingInterval = 100,
+                        Filter = new ExtensionObject(Filter(processingInterval)),
+                        DiscardOldest = true,
+                        QueueSize = 10
+                    }
+                }
+            };
+
+            ModifyMonitoredItemsResponse modified = await m_server.ModifyMonitoredItemsAsync(
+                m_secureChannelContext,
+                m_requestHeader,
+                subscription.SubscriptionId,
+                TimestampsToReturn.Both,
+                itemsToModify,
+                CancellationToken.None).ConfigureAwait(false);
+
+            Assert.IsTrue(StatusCode.IsGood(modified.Results[0].StatusCode), modified.Results[0].StatusCode.ToString());
+            var result = modified.Results[0].FilterResult?.Body as AggregateFilterResult;
+            Assert.That(result, Is.Not.Null, "AggregateFilterResult");
+
+            if (double.IsNaN(processingInterval))
+            {
+                Assert.That(double.IsNaN(result.RevisedProcessingInterval), Is.False, "the revised interval is not NaN");
+                Assert.That(result.RevisedProcessingInterval, Is.GreaterThanOrEqualTo(100), "at least the sampling interval");
+            }
+            else
+            {
+                Assert.That(result.RevisedProcessingInterval, Is.EqualTo(processingInterval));
+            }
+
+            Assert.That(
+                result.RevisedProcessingInterval,
+                Is.GreaterThanOrEqualTo(m_server.CurrentInstance.AggregateManager.MinimumProcessingInterval));
+            Assert.That(result.RevisedStartTime, Is.EqualTo(startTime), "the start time needs no revision");
+            Assert.That(result.RevisedAggregateConfiguration, Is.Not.Null);
+        }
+
+        /// <summary>
+        /// ModifyMonitoredItems validates the filter like CreateMonitoredItems: an AggregateFilter with
+        /// AnnotationCount is refused with Bad_AggregateNotSupported (Part 13 §5.4.3.20: Annotations
+        /// never reach a MonitoredItem), before the item is changed, so it can still be modified to
+        /// another aggregate afterwards.
+        /// </summary>
+        [Test]
+        public async Task ReferenceModifyToAnnotationCountIsRefusedAsync()
+        {
+            ushort namespaceIndex = (ushort)m_server.CurrentInstance.NamespaceUris.GetIndex(
+                Quickstarts.ReferenceServer.Namespaces.ReferenceServer);
+            CreateSubscriptionResponse subscription = await m_server.CreateSubscriptionAsync(
+                m_secureChannelContext,
+                m_requestHeader,
+                1000,
+                100,
+                10,
+                0,
+                true,
+                0,
+                CancellationToken.None).ConfigureAwait(false);
+            DateTime startTime = DateTime.UtcNow;
+            MonitoringParameters Parameters(NodeId aggregateType)
+            {
+                return new MonitoringParameters
+                {
+                    ClientHandle = 1,
+                    SamplingInterval = 100,
+                    Filter = new ExtensionObject(new AggregateFilter
+                    {
+                        StartTime = startTime,
+                        AggregateType = aggregateType,
+                        ProcessingInterval = 1000,
+                        AggregateConfiguration = new AggregateConfiguration
+                        {
+                            UseServerCapabilitiesDefaults = true
+                        }
+                    }),
+                    DiscardOldest = true,
+                    QueueSize = 10
+                };
+            }
+
+            CreateMonitoredItemsResponse created = await m_server.CreateMonitoredItemsAsync(
+                m_secureChannelContext,
+                m_requestHeader,
+                subscription.SubscriptionId,
+                TimestampsToReturn.Both,
+                new MonitoredItemCreateRequestCollection
+                {
+                    new MonitoredItemCreateRequest
+                    {
+                        ItemToMonitor = new ReadValueId
+                        {
+                            AttributeId = Attributes.Value,
+                            NodeId = new NodeId("Scalar_Static_Double", namespaceIndex)
+                        },
+                        MonitoringMode = MonitoringMode.Reporting,
+                        RequestedParameters = Parameters(ObjectIds.AggregateFunction_Average)
+                    }
+                },
+                CancellationToken.None).ConfigureAwait(false);
+            Assert.IsTrue(StatusCode.IsGood(created.Results[0].StatusCode), created.Results[0].StatusCode.ToString());
+
+            async Task<StatusCode> ModifyAsync(NodeId aggregateType)
+            {
+                ModifyMonitoredItemsResponse modified = await m_server.ModifyMonitoredItemsAsync(
+                    m_secureChannelContext,
+                    m_requestHeader,
+                    subscription.SubscriptionId,
+                    TimestampsToReturn.Both,
+                    new MonitoredItemModifyRequestCollection
+                    {
+                        new MonitoredItemModifyRequest
+                        {
+                            MonitoredItemId = created.Results[0].MonitoredItemId,
+                            RequestedParameters = Parameters(aggregateType)
+                        }
+                    },
+                    CancellationToken.None).ConfigureAwait(false);
+                return modified.Results[0].StatusCode;
+            }
+
+            StatusCode refused = await ModifyAsync(ObjectIds.AggregateFunction_AnnotationCount).ConfigureAwait(false);
+            Assert.AreEqual((uint)StatusCodes.BadAggregateNotSupported, refused.Code);
+
+            StatusCode accepted = await ModifyAsync(ObjectIds.AggregateFunction_Maximum).ConfigureAwait(false);
+            Assert.IsTrue(StatusCode.IsGood(accepted), "the item is unchanged and can still be modified: " + accepted);
         }
 
         [Test]

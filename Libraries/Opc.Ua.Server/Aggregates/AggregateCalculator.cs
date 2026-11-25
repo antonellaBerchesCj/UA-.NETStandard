@@ -81,6 +81,8 @@ namespace Opc.Ua.Server
             m_stepped = stepped;
             m_validDataTypes = AggregateManager.GetValidDataTypes(aggregateId);
             m_numericOnly = m_validDataTypes == AggregateManager.AggregateDataTypes.Numeric;
+            m_valueInputs = GetValueInputs(aggregateId);
+            m_outsideInputs = GetOutsideInputs(aggregateId);
             Configuration = configuration;
             TimeFlowsBackward = endTime < startTime;
 
@@ -230,6 +232,16 @@ namespace Opc.Ua.Server
                 EarliestRawTimestamp = value.SourceTimestamp;
             }
 
+            // a value whose data type the aggregate does not support (Part 13 Table 50). Until one
+            // is queued, every value an interval can use is valid, so the check per interval is
+            // skipped (UsesValidDataTypes).
+            if (!m_unsupportedValueQueued &&
+                m_validDataTypes != AggregateManager.AggregateDataTypes.All &&
+                !IsValidDataType(value))
+            {
+                m_unsupportedValueQueued = true;
+            }
+
             // ensure value list is always ordered from past to future.
             if (TimeFlowsBackward)
             {
@@ -246,13 +258,47 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Queues the timestamp of an Annotation of the variable for the AnnotationCount aggregate
         /// (Part 13 §5.4.3.20). Annotations are not raw values: they do not move the start or end of
-        /// data, and the other aggregates ignore them. They can be queued in any order.
+        /// data, and the other aggregates ignore them. They can be queued in any order, but before the
+        /// first call of <see cref="GetProcessedValue"/>: an interval that has been calculated is not
+        /// calculated again, so an Annotation queued later for it is not counted. Like
+        /// <see cref="QueueAnnotations"/>, this records that the Annotations are supplied. To queue many
+        /// Annotations, use <see cref="QueueAnnotations"/>, which sorts them once.
         /// </summary>
         /// <param name="timestamp">The timestamp of the Annotation, i.e. of the value it annotates.</param>
         public void QueueAnnotation(DateTime timestamp)
         {
+            m_annotationsSupplied = true;
             int index = m_annotations.BinarySearch(timestamp);
             m_annotations.Insert(index < 0 ? ~index : index, timestamp);
+        }
+
+        /// <summary>
+        /// Queues the timestamps of the Annotations of the variable for the AnnotationCount aggregate
+        /// (Part 13 §5.4.3.20) and records that the Annotations are supplied, also when there are
+        /// none: an interval within the data then counts 0. Only the history layer has the
+        /// Annotations, so the calculator cannot tell "no Annotations" from "none supplied". Without
+        /// this call or <see cref="QueueAnnotation"/>, AnnotationCount returns
+        /// Bad_AggregateNotSupported for every interval (OPC 10000-11 §6.5.4.2: the Aggregate is not
+        /// valid for the Node). The other aggregates ignore Annotations, so a host only needs to call
+        /// this for AnnotationCount. Queue the Annotations before the first call of
+        /// <see cref="GetProcessedValue"/>: an interval that has been calculated is not calculated
+        /// again, so an Annotation queued later for it is not counted.
+        /// </summary>
+        /// <param name="timestamps">The timestamps of the Annotations, in any order; empty if there are none.</param>
+        /// <exception cref="ArgumentNullException"><paramref name="timestamps"/> is null.</exception>
+        public void QueueAnnotations(IEnumerable<DateTime> timestamps)
+        {
+            if (timestamps == null)
+            {
+                throw new ArgumentNullException(nameof(timestamps));
+            }
+
+            m_annotationsSupplied = true;
+
+            // add them all and sort once: inserting them one by one in order is quadratic when they
+            // arrive newest first.
+            m_annotations.AddRange(timestamps);
+            m_annotations.Sort();
         }
 
         /// <summary>
@@ -300,7 +346,17 @@ namespace Opc.Ua.Server
             // compute the value.
             DataValue value;
 
-            if (!IsValidConfiguration(Configuration))
+            // AnnotationCount needs the Annotations of the variable, which only the history layer
+            // has (QueueAnnotations); without them the aggregate is not valid for the Node
+            // (OPC 10000-11 §6.5.4.2), and the result has no value and no aggregate bits.
+            bool supported = m_annotationsSupplied || AggregateId != ObjectIds.AggregateFunction_AnnotationCount;
+
+            if (!supported)
+            {
+                DateTime timestamp = GetTimestamp(CurrentSlice);
+                value = new DataValue(Variant.Null, StatusCodes.BadAggregateNotSupported, timestamp, timestamp);
+            }
+            else if (!IsValidConfiguration(Configuration))
             {
                 // Part 13 §4.2.1.2: PercentDataGood/PercentDataBad above 100 or with
                 // PercentDataGood < 100 - PercentDataBad give Bad_AggregateInvalidInputs.
@@ -330,20 +386,30 @@ namespace Opc.Ua.Server
                 {
                     value = GetInvalidInputsValue(CurrentSlice);
                 }
+                // a value that cannot be stored in the result type (Variant and TypeInfo report
+                // this as a ServiceResultException). Nothing may escape: a monitored item with an
+                // AggregateFilter calls this on every Write and Publish.
+                catch (ServiceResultException)
+                {
+                    value = GetInvalidInputsValue(CurrentSlice);
+                }
             }
 
             // check if overlapping the start or end of data (Part 13 §5.3.3.2): the interval that
             // contains the start of data, and the interval that contains the end of data unless
             // the value was extrapolated. Both checks use the chronological interval, so they
             // apply in either time direction.
-            if (SetPartialBit && m_startOfData != DateTime.MinValue)
+            if (SetPartialBit && supported && m_startOfData != DateTime.MinValue)
             {
                 bool containsStartOfData = m_startOfData > earlyTime && m_startOfData < lateTime;
                 bool containsEndOfData = !UsingExtrapolation && m_endOfData >= earlyTime && m_endOfData < lateTime;
 
                 // the last interval is shorter than the processing interval and data exists beyond
-                // the end time (§5.3.3.2).
+                // the end time (§5.3.3.2). This is the "rest" of a range the processing interval
+                // does not divide evenly (Table 49); a processing interval of at least the range
+                // gives one interval [Start, End), as 0 does, which is not Partial for this reason.
                 bool shortenedWithDataBeyondEnd = CurrentSlice.Partial &&
+                    ProcessingInterval < Math.Abs((EndTime - StartTime).TotalMilliseconds) &&
                     (TimeFlowsBackward ? m_startOfData < earlyTime : m_endOfData >= lateTime);
 
                 if (containsStartOfData || containsEndOfData || shortenedWithDataBeyondEnd)
@@ -382,9 +448,21 @@ namespace Opc.Ua.Server
                     ii = CurrentSlice.SecondEarlyBound.Previous;
                 }
 
+                // the last usable value among the deleted ones is kept (GetLastUsableValueBefore):
+                // with TreatUncertainAsBad = True a run of Uncertain values can be longer than an
+                // interval. Only that one value is kept, so the memory stays bounded.
+                bool rememberUsable = true;
+
                 while (ii != null)
                 {
                     LinkedListNode<DataValue> next = ii.Previous;
+
+                    if (rememberUsable && IsGood(ii.Value))
+                    {
+                        m_lastUsableValueRemoved = ii.Value;
+                        rememberUsable = false;
+                    }
+
                     m_values.Remove(ii);
                     ii = next;
                 }
@@ -494,7 +572,9 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Original data type of the raw values (e.g. Boolean, String, Double), before any aggregation.
         /// Determines how regions are treated: types like Boolean/String aren't interpolatable,
-        /// so they follow different Duration rules than numeric types.
+        /// so they follow different Duration rules than numeric types. Only scalar values count:
+        /// an array sample cannot be interpolated, so the type of a calculated value is never an
+        /// array type (a Variant cannot hold a scalar with an array TypeInfo).
         /// </summary>
         protected TypeInfo RawDataType
         {
@@ -503,7 +583,8 @@ namespace Opc.Ua.Server
                 for (var i = m_values.First; i != null; i = i.Next)
                 {
                     var typeInfo = i.Value.WrappedValue.TypeInfo;
-                    if (!i.Value.WrappedValue.IsNull && typeInfo != null && typeInfo.BuiltInType != BuiltInType.Null)
+                    if (!i.Value.WrappedValue.IsNull && typeInfo != null && typeInfo.BuiltInType != BuiltInType.Null &&
+                        typeInfo.ValueRank < 0)
                     {
                         return typeInfo;
                     }
@@ -661,6 +742,26 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The last raw value before the slice that the aggregate can use (IsGood: not Bad, and with
+        /// TreatUncertainAsBad = True not Uncertain), such as the previous value of
+        /// NumberOfTransitions (Part 13 §5.4.3.24, Table 72). The early bound is the last non-Bad
+        /// value before the slice, so the search starts there; if the value was already deleted as
+        /// no longer needed for the bounds, the last usable deleted value is returned.
+        /// </summary>
+        private protected DataValue GetLastUsableValueBefore(TimeSlice slice)
+        {
+            for (LinkedListNode<DataValue> ii = slice.EarlyBound; ii != null; ii = ii.Previous)
+            {
+                if (IsGood(ii.Value))
+                {
+                    return ii.Value;
+                }
+            }
+
+            return m_lastUsableValueRemoved;
+        }
+
+        /// <summary>
         /// Stores information about a slice of data to be processed.
         /// </summary>
         protected class TimeSlice
@@ -747,7 +848,12 @@ namespace Opc.Ua.Server
                     slice.EndTime = previousSlice.StartTime;
                 }
 
-                slice.StartTime = slice.EndTime.AddMilliseconds(-ProcessingInterval);
+                // an interval that reaches past the end of the request ends there (Part 13 Table
+                // 49: an interval of at least the range is one interval), also when it is too long
+                // for a DateTime (+Infinity, 1e300), which AddMilliseconds would reject.
+                slice.StartTime = ProcessingInterval > (slice.EndTime - EndTime).TotalMilliseconds
+                    ? DateTime.MinValue
+                    : slice.EndTime.AddMilliseconds(-ProcessingInterval);
 
                 // check for end of request.
                 if (slice.StartTime < EndTime)
@@ -767,7 +873,12 @@ namespace Opc.Ua.Server
                     slice.StartTime = previousSlice.EndTime;
                 }
 
-                slice.EndTime = slice.StartTime.AddMilliseconds(ProcessingInterval);
+                // an interval that reaches past the end of the request ends there (Part 13 Table
+                // 49: an interval of at least the range is one interval), also when it is too long
+                // for a DateTime (+Infinity, 1e300), which AddMilliseconds would reject.
+                slice.EndTime = ProcessingInterval > (EndTime - slice.StartTime).TotalMilliseconds
+                    ? DateTime.MaxValue
+                    : slice.StartTime.AddMilliseconds(ProcessingInterval);
 
                 // check for end of request.
                 if (slice.EndTime > EndTime)
@@ -991,59 +1102,137 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
-        /// True if every non-Bad value the interval uses has a data type the aggregate supports
-        /// (Part 13 Table 50). The values used are the raw values in the interval and the raw values
-        /// the bounds are calculated from; Interpolative uses only the bound at the start time,
-        /// DeltaBounds only its two bounds, and NumberOfTransitions also the non-Bad value before the
-        /// interval. A Bad value is not used, so its data type does not matter.
+        /// True if every value the interval uses has a data type the aggregate supports (Part 13
+        /// Table 50). The values used are the raw values in the interval that the aggregate reads
+        /// (<see cref="ReadValuesAreValid"/>) and the raw values the bounds are calculated from;
+        /// Interpolative uses only the bound at the start time, DeltaBounds only its two bounds, and
+        /// NumberOfTransitions also the previous value it compares with. A Bad value is not used, so
+        /// its data type does not matter. The check reads values only when a value of an unsupported
+        /// data type has been queued; until then every value is valid.
         /// </summary>
         private bool UsesValidDataTypes(TimeSlice slice)
         {
-            if (m_validDataTypes == AggregateManager.AggregateDataTypes.All || m_values.First == null)
+            if (m_validDataTypes == AggregateManager.AggregateDataTypes.All ||
+                !m_unsupportedValueQueued ||
+                m_values.First == null)
             {
                 return true;
             }
 
-            NodeId id = AggregateId;
-            bool interpolative = id == ObjectIds.AggregateFunction_Interpolative;
-
-            // Interpolative and DeltaBounds use only their bounds, not the raw values in between.
-            if (!interpolative && id != ObjectIds.AggregateFunction_DeltaBounds)
+            if (m_valueInputs != ValueInputs.None)
             {
                 List<DataValue> values = GetValues(slice);
 
-                if (values != null && !values.TrueForAll(IsValidDataType))
+                if (values != null && !ReadValuesAreValid(values))
                 {
                     return false;
                 }
             }
 
-            // Interpolative returns the value at the start of the interval in the request direction.
-            if (interpolative)
+            switch (m_outsideInputs)
             {
-                return BoundSourcesAreValid(GetTimestamp(slice), true);
+                case OutsideInputs.InterpolatedStartBound:
+                    // Interpolative returns the value at the start of the interval in the request
+                    // direction.
+                    return BoundSourcesAreValid(GetTimestamp(slice), true);
+                case OutsideInputs.InterpolatedBounds:
+                    return BoundSourcesAreValid(slice.StartTime, true) && BoundSourcesAreValid(slice.EndTime, true);
+                case OutsideInputs.PreviousValue:
+                    // the previous value (Table 72) is chosen like the values in the interval.
+                    return IsValidDataType(GetLastUsableValueBefore(slice));
+                case OutsideInputs.SimpleBounds:
+                    return BoundSourcesAreValid(slice.StartTime, false) && BoundSourcesAreValid(slice.EndTime, false);
+                default:
+                    return true;
+            }
+        }
+
+        /// <summary>
+        /// The raw values in the interval that an aggregate reads, for the data type check (Part 13
+        /// Table 50).
+        /// </summary>
+        private enum ValueInputs
+        {
+            /// <summary>None: Interpolative and DeltaBounds use only their bounds.</summary>
+            None,
+
+            /// <summary>The values that TreatUncertainAsBad leaves usable (§4.2.1.2).</summary>
+            Usable,
+
+            /// <summary>The Good values: Average, StandardDeviation and Variance.</summary>
+            Good,
+
+            /// <summary>The first and last Good values: Delta.</summary>
+            FirstAndLastGood
+        }
+
+        /// <summary>
+        /// The values outside the interval that an aggregate reads, for the data type check (Part 13
+        /// Table 50).
+        /// </summary>
+        private enum OutsideInputs
+        {
+            /// <summary>No value outside the interval.</summary>
+            None,
+
+            /// <summary>The interpolated bound at the start of the interval: Interpolative.</summary>
+            InterpolatedStartBound,
+
+            /// <summary>The interpolated bounds of the interval: TimeAverage and Total.</summary>
+            InterpolatedBounds,
+
+            /// <summary>The Simple Bounding Values of the interval.</summary>
+            SimpleBounds,
+
+            /// <summary>The previous value: NumberOfTransitions.</summary>
+            PreviousValue
+        }
+
+        /// <summary>
+        /// Returns the raw values in the interval that the aggregate reads.
+        /// </summary>
+        private static ValueInputs GetValueInputs(NodeId id)
+        {
+            if (id == ObjectIds.AggregateFunction_Interpolative || id == ObjectIds.AggregateFunction_DeltaBounds)
+            {
+                return ValueInputs.None;
+            }
+
+            if (id == ObjectIds.AggregateFunction_Delta)
+            {
+                return ValueInputs.FirstAndLastGood;
+            }
+
+            if (id == ObjectIds.AggregateFunction_Average ||
+                id == ObjectIds.AggregateFunction_StandardDeviationSample ||
+                id == ObjectIds.AggregateFunction_StandardDeviationPopulation ||
+                id == ObjectIds.AggregateFunction_VarianceSample ||
+                id == ObjectIds.AggregateFunction_VariancePopulation)
+            {
+                return ValueInputs.Good;
+            }
+
+            return ValueInputs.Usable;
+        }
+
+        /// <summary>
+        /// Returns the values outside the interval that the aggregate reads.
+        /// </summary>
+        private static OutsideInputs GetOutsideInputs(NodeId id)
+        {
+            if (id == ObjectIds.AggregateFunction_Interpolative)
+            {
+                return OutsideInputs.InterpolatedStartBound;
             }
 
             if (id == ObjectIds.AggregateFunction_TimeAverage || id == ObjectIds.AggregateFunction_Total)
             {
-                return BoundSourcesAreValid(slice.StartTime, true) && BoundSourcesAreValid(slice.EndTime, true);
+                return OutsideInputs.InterpolatedBounds;
             }
 
             if (id == ObjectIds.AggregateFunction_NumberOfTransitions)
             {
-                // slices are chronological in both directions: StartTime is the early time. The
-                // previous value is the non-Bad value before the interval (Table 72), a bound.
-                DataValue prior = null;
-
-                for (LinkedListNode<DataValue> ii = m_values.First; ii != null && CompareTimestamps(slice.StartTime, ii) > 0; ii = ii.Next)
-                {
-                    if (IsBoundCandidate(ii.Value))
-                    {
-                        prior = ii.Value;
-                    }
-                }
-
-                return IsValidDataType(prior);
+                return OutsideInputs.PreviousValue;
             }
 
             if (id == ObjectIds.AggregateFunction_TimeAverage2 ||
@@ -1057,7 +1246,41 @@ namespace Opc.Ua.Server
                 id == ObjectIds.AggregateFunction_DurationInStateZero ||
                 id == ObjectIds.AggregateFunction_DurationInStateNonZero)
             {
-                return BoundSourcesAreValid(slice.StartTime, false) && BoundSourcesAreValid(slice.EndTime, false);
+                return OutsideInputs.SimpleBounds;
+            }
+
+            return OutsideInputs.None;
+        }
+
+        /// <summary>
+        /// True if the raw values in the interval that the aggregate reads have a supported data type
+        /// (Part 13 Table 50). A value the aggregate does not read is not an input, so it cannot keep
+        /// the value from being derived (Table 45: Bad_AggregateInvalidInputs); its status still counts
+        /// in the StatusCode calculation. Delta reads its first and last Good values (§5.4.3.27);
+        /// Average, StandardDeviation and Variance read the Good values (§5.4.3.5, §5.4.3.37-40); the
+        /// other aggregates read the values that TreatUncertainAsBad leaves usable (§4.2.1.2).
+        /// </summary>
+        private bool ReadValuesAreValid(List<DataValue> values)
+        {
+            if (m_valueInputs == ValueInputs.FirstAndLastGood)
+            {
+                int first = values.FindIndex(v => StatusCode.IsGood(v.StatusCode));
+
+                return first < 0 ||
+                    (IsValidDataType(values[first]) &&
+                    IsValidDataType(values[values.FindLastIndex(v => StatusCode.IsGood(v.StatusCode))]));
+            }
+
+            bool goodOnly = m_valueInputs == ValueInputs.Good;
+
+            foreach (DataValue value in values)
+            {
+                bool read = goodOnly ? StatusCode.IsGood(value.StatusCode) : IsGood(value);
+
+                if (read && !IsValidDataType(value))
+                {
+                    return false;
+                }
             }
 
             return true;
@@ -1067,7 +1290,9 @@ namespace Opc.Ua.Server
         /// True if the raw values a bound at the timestamp is calculated from have a supported data
         /// type: the raw value at the timestamp, or else the value before it and (sloped) the value
         /// after it. Interpolated bounds skip Bad values (§3.1.8); Simple Bounding Values use the
-        /// nearest raw values (§3.1.9).
+        /// nearest raw values (§3.1.9). Without a value before the timestamp, or with a Bad one for a
+        /// Simple Bounding Value, the bound is Bad_NoData (§3.1.8, §3.1.9): the value after it is not
+        /// read, so it cannot make the interval invalid.
         /// </summary>
         private bool BoundSourcesAreValid(DateTime timestamp, bool interpolated)
         {
@@ -1109,6 +1334,13 @@ namespace Opc.Ua.Server
                     after = ii.Value;
                     break;
                 }
+            }
+
+            // no value before the timestamp, or a Bad one (Simple Bounding Values): the bound is
+            // Bad_NoData and nothing is read.
+            if (before == null || StatusCode.IsBad(before.StatusCode))
+            {
+                return true;
             }
 
             return IsValidDataType(before) && (Stepped || IsValidDataType(after));
@@ -1307,7 +1539,9 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculate the value at the timestamp using sloped interpolation. The interpolated value
         /// is converted back to the variable's original type with TypeInfo.Cast (as in 1.5.378).
-        /// A missing bound or a conversion error gives Bad_TypeMismatch.
+        /// A missing bound or a conversion error gives Bad_TypeMismatch, as in 1.5.378 (kept for
+        /// compatibility of this public method; the calculators use the overload with
+        /// useOriginalType, which gives Bad_AggregateInvalidInputs).
         /// </summary>
         public static DataValue SlopedInterpolate(
             DateTime timestamp,
@@ -1316,7 +1550,7 @@ namespace Opc.Ua.Server
         {
             try
             {
-                DataValue dataValue = SlopedInterpolate(timestamp, earlyBound, lateBound, false);
+                DataValue dataValue = SlopedInterpolateValue(timestamp, earlyBound, lateBound, false);
 
                 // only an interpolated value is a Double that is converted back.
                 if (StatusCode.IsNotBad(dataValue.StatusCode) && StatusCode.IsNotBad(lateBound.StatusCode))
@@ -1349,6 +1583,8 @@ namespace Opc.Ua.Server
         /// useOriginalType=true rounds the double result (e.g. Int)
         /// useOriginalType=false it stays a raw Double
         /// </param>
+        /// A conversion error gives Bad_AggregateInvalidInputs (Part 13 Table 45: "errors attempting
+        /// to perform data conversions").
         /// </summary>
         public static DataValue SlopedInterpolate(
             DateTime timestamp,
@@ -1363,70 +1599,88 @@ namespace Opc.Ua.Server
 
             try
             {
-                // can't interpolate if no start bound.
-                if (StatusCode.IsBad(earlyBound.StatusCode))
-                {
-                    return new DataValue(Variant.Null, StatusCodes.BadNoData, timestamp, timestamp);
-                }
-
-                // revert to stepped if no end bound.
-                if (StatusCode.IsBad(lateBound.StatusCode))
-                {
-                    DataValue dataValue2 = SteppedInterpolate(timestamp, earlyBound);
-
-                    if (StatusCode.IsNotBad(dataValue2.StatusCode))
-                    {
-                        dataValue2.StatusCode = dataValue2.StatusCode
-                            .SetCodeBits(StatusCodes.UncertainDataSubNormal);
-                    }
-
-                    return dataValue2;
-                }
-
-                // convert to doubles.
-                double earlyValue = CastToDouble(earlyBound);
-                double lateValue = CastToDouble(lateBound);
-
-                // do interpolation.
-                double range = (lateBound.SourceTimestamp - earlyBound.SourceTimestamp)
-                    .TotalMilliseconds;
-                double slope = (lateValue - earlyValue) / range;
-                double calculatedValue =
-                    (slope * (timestamp - earlyBound.SourceTimestamp).TotalMilliseconds) +
-                    earlyValue;
-
-                // convert back to original type.
-                var dataValue = new DataValue
-                {
-                    WrappedValue = useOriginalType
-                        ? CastToOriginalType(calculatedValue, earlyBound)
-                        : new Variant(calculatedValue, TypeInfo.Scalars.Double),
-                    SourceTimestamp = timestamp,
-                    ServerTimestamp = timestamp,
-                    StatusCode = StatusCodes.Good
-                };
-
-                // update status code.
-                if (StatusCode.IsNotGood(earlyBound.StatusCode) ||
-                    StatusCode.IsNotGood(lateBound.StatusCode))
-                {
-                    dataValue.StatusCode = StatusCodes.UncertainDataSubNormal;
-                }
-
-                dataValue.StatusCode = dataValue.StatusCode
-                    .SetAggregateBits(AggregateBits.Interpolated);
-
-                return dataValue;
+                return SlopedInterpolateValue(timestamp, earlyBound, lateBound, useOriginalType);
             }
             // exception occurs on data conversion errors.
             catch (Exception)
             {
                 return new DataValue(
                     Variant.Null,
-                    StatusCodes.BadTypeMismatch,
+                    StatusCodes.BadAggregateInvalidInputs,
                     timestamp,
                     timestamp);
             }
+        }
+
+        /// <summary>
+        /// Calculates the value at the timestamp using sloped interpolation. Throws on a missing
+        /// bound and on data conversion errors; the callers decide which status code that is.
+        /// </summary>
+        private static DataValue SlopedInterpolateValue(
+            DateTime timestamp,
+            DataValue earlyBound,
+            DataValue lateBound,
+            bool useOriginalType)
+        {
+            if (earlyBound is null)
+            {
+                throw new ArgumentNullException(nameof(earlyBound));
+            }
+
+            // can't interpolate if no start bound.
+            if (StatusCode.IsBad(earlyBound.StatusCode))
+            {
+                return new DataValue(Variant.Null, StatusCodes.BadNoData, timestamp, timestamp);
+            }
+
+            // revert to stepped if no end bound.
+            if (StatusCode.IsBad(lateBound.StatusCode))
+            {
+                DataValue dataValue2 = SteppedInterpolate(timestamp, earlyBound);
+
+                if (StatusCode.IsNotBad(dataValue2.StatusCode))
+                {
+                    dataValue2.StatusCode = dataValue2.StatusCode
+                        .SetCodeBits(StatusCodes.UncertainDataSubNormal);
+                }
+
+                return dataValue2;
+            }
+
+            // convert to doubles.
+            double earlyValue = CastToDouble(earlyBound);
+            double lateValue = CastToDouble(lateBound);
+
+            // do interpolation.
+            double range = (lateBound.SourceTimestamp - earlyBound.SourceTimestamp)
+                .TotalMilliseconds;
+            double slope = (lateValue - earlyValue) / range;
+            double calculatedValue =
+                (slope * (timestamp - earlyBound.SourceTimestamp).TotalMilliseconds) +
+                earlyValue;
+
+            // convert back to original type.
+            var dataValue = new DataValue
+            {
+                WrappedValue = useOriginalType
+                    ? CastToOriginalType(calculatedValue, earlyBound)
+                    : new Variant(calculatedValue, TypeInfo.Scalars.Double),
+                SourceTimestamp = timestamp,
+                ServerTimestamp = timestamp,
+                StatusCode = StatusCodes.Good
+            };
+
+            // update status code.
+            if (StatusCode.IsNotGood(earlyBound.StatusCode) ||
+                StatusCode.IsNotGood(lateBound.StatusCode))
+            {
+                dataValue.StatusCode = StatusCodes.UncertainDataSubNormal;
+            }
+
+            dataValue.StatusCode = dataValue.StatusCode
+                .SetAggregateBits(AggregateBits.Interpolated);
+
+            return dataValue;
         }
 
         /// <summary>
@@ -1768,25 +2022,6 @@ namespace Opc.Ua.Server
             bool ignoreBadData,
             bool useSteppedCalculations)
         {
-            return GetRegionsInValueSet(values, ignoreBadData, useSteppedCalculations, false);
-        }
-
-        /// <summary>
-        /// Returns the regions in the value set. With <paramref name="omitUncertain"/> an Uncertain
-        /// value is treated as Bad whatever TreatUncertainAsBad is, for aggregates whose definition
-        /// leaves out all non-Good data (TimeAverage2 and Total2, Part 13 §5.4.3.7, Tables 55, 57).
-        /// </summary>
-        private protected List<SubRegion> GetRegionsInValueSet(
-            List<DataValue> values,
-            bool ignoreBadData,
-            bool useSteppedCalculations,
-            bool omitUncertain)
-        {
-            bool IsUsable(DataValue value)
-            {
-                return omitUncertain ? value != null && StatusCode.IsGood(value.StatusCode) : IsGood(value);
-            }
-
             // nothing to do if no data.
             if (values == null)
             {
@@ -1809,9 +2044,11 @@ namespace Opc.Ua.Server
                     {
                         currentValue = CastToDouble(values[ii]);
                     }
+                    // a value that cannot be converted counts as Bad; Part 13 Table 45 names
+                    // Bad_AggregateInvalidInputs for data conversion errors.
                     catch (Exception)
                     {
-                        currentStatus = StatusCodes.BadTypeMismatch;
+                        currentStatus = StatusCodes.BadAggregateInvalidInputs;
                     }
                 }
                 else
@@ -1829,7 +2066,7 @@ namespace Opc.Ua.Server
                     // always keep the first region.
                     if (currentRegion != null)
                     {
-                        if (!IsUsable(values[ii]))
+                        if (!IsGood(values[ii]))
                         {
                             // set the status to sub normal if bad end data ignored.
                             if (StatusCode.IsNotBad(currentRegion.StatusCode))
@@ -1859,7 +2096,7 @@ namespace Opc.Ua.Server
                         currentRegion.EndValue = currentRegion.StartValue;
                     }
                     // using interpolated calculations means the end affects the status of the current region.
-                    else if (IsUsable(values[ii]))
+                    else if (IsGood(values[ii]))
                     {
                         // handle case with uncertain end point.
                         if (StatusCode.IsNotGood(values[ii].StatusCode) &&
@@ -1883,11 +2120,24 @@ namespace Opc.Ua.Server
                         }
                     }
 
-                    // calculate region span. A region that starts at the last raw value runs to the
-                    // end bound like any other region (Part 13 §5.4.3.31, §5.4.3.32: each region starts
-                    // with a data point; Tables 55 and 57: a missing end bound is Bad_NoData).
-                    currentRegion.Duration = (currentTime - currentRegion.StartTime)
-                        .TotalMilliseconds;
+                    // calculate region span. At the end of data (a Good region whose end bound is the
+                    // Bad_NoData bound after the last raw value) the region lasts one unit of the time
+                    // resolution, 1 ms, as in 1.5.378: no data exists after the last raw value (Part 13
+                    // §5.4.2.4; Annex A, whose DurationInStateNonZero values 7001 and 10001 the WG
+                    // accepted in Mantis 5049). This applies to DurationGood/Bad, PercentGood/Bad,
+                    // DurationInStateZero/NonZero, TimeAverage2 and Total2.
+                    if (!ignoreBadData &&
+                        IsGood(currentRegion.DataPoint) &&
+                        currentStatus == StatusCodes.BadNoData &&
+                        ii == values.Count - 1)
+                    {
+                        currentRegion.Duration = 1;
+                    }
+                    else
+                    {
+                        currentRegion.Duration = (currentTime - currentRegion.StartTime)
+                            .TotalMilliseconds;
+                    }
 
                     regions.Add(currentRegion);
                 }
@@ -1898,7 +2148,7 @@ namespace Opc.Ua.Server
                 // treated as any other Uncertain value in the interval (Table 55). With Interpolated
                 // Bounding Values an Uncertain start bound is used and makes the result Uncertain.
                 if (StatusCode.IsUncertain(currentStatus) &&
-                    !IsUsable(values[ii]) &&
+                    !IsGood(values[ii]) &&
                     (currentRegion != null || !ignoreBadData))
                 {
                     currentStatus = StatusCodes.BadNoData;
@@ -2059,11 +2309,16 @@ namespace Opc.Ua.Server
         private readonly ILogger m_logger;
         private readonly LinkedList<DataValue> m_values;
         private readonly List<DateTime> m_annotations = [];
+        private bool m_annotationsSupplied;
+        private DataValue m_lastUsableValueRemoved;
         private DateTime m_startOfData;
         private DateTime m_endOfData;
         private readonly bool m_stepped;
         private readonly bool m_numericOnly;
         private readonly AggregateManager.AggregateDataTypes m_validDataTypes;
+        private readonly ValueInputs m_valueInputs;
+        private readonly OutsideInputs m_outsideInputs;
+        private bool m_unsupportedValueQueued;
         private bool m_nonNumericData;
     }
 }

@@ -32,7 +32,11 @@ and raw-read ordering remain unchanged.
 ## Processed-read behavior
 
 - Forward and reverse ranges are supported.
-- Leading and trailing bounds are supplied from the existing raw source.
+- Leading and trailing bounds are supplied from the existing raw source. The raw source is
+  positioned by ServerTimestamp, but the bounds are chosen by SourceTimestamp, the time the
+  calculator uses: the last value at or before StartTime and the first value beyond EndTime (the
+  other way round when time flows backward), also when a StartTime or EndTime falls between the
+  ServerTimestamp and the SourceTimestamp of a raw value.
 - Aggregate configuration uses an explicit request when supplied; an implicit
   or requested server default is resolved through `AggregateManager`.
 - Results are buffered as a stable request snapshot, limited to 100,000
@@ -44,7 +48,11 @@ and raw-read ordering remain unchanged.
 - Index range, data encoding, and `TimestampsToReturn` are applied to every
   result page.
 - `AnnotationCount` counts the annotation sidecar timestamps (duplicates
-  included), passed to the calculator with `AggregateCalculator.QueueAnnotation`.
+  included), passed to the calculator with `AggregateCalculator.QueueAnnotations`,
+  also when there are none. They are passed only for AnnotationCount, and before the raw
+  values: an interval that has been calculated is not calculated again, so an Annotation
+  queued after it is not counted. `QueueAnnotations` sorts the timestamps once, so their
+  order does not matter.
   The raw history decides where the data starts and ends: an interval before or
   after it is Bad_NoData, and an interval at its edge is Partial (Part 13 Table 68).
 
@@ -52,28 +60,88 @@ and raw-read ordering remain unchanged.
 
 The aggregate calculators follow OPC 10000-13 v1.05.07 where its text is clear; where it leaves a
 point open they keep the 1.5.378 behaviour. No public member of the calculators is removed or
-changed (`AggregateCalculator.SlopedInterpolate` still returns Bad_TypeMismatch instead of throwing);
-`AggregateCalculator.QueueAnnotation` is new.
-`Tests/Opc.Ua.Server.Tests/Part13/Part13Master378BehaviourTests.cs` compares every result with the
-1.5.378 output and names the clause behind each difference (see `Tests/Opc.Ua.Server.Tests/Part13/README.md`).
+changed (`AggregateCalculator.SlopedInterpolate(timestamp, earlyBound, lateBound)` still returns
+Bad_TypeMismatch instead of throwing); `AggregateCalculator.QueueAnnotation` and
+`AggregateCalculator.QueueAnnotations` are new, and `IAggregateCalculator` is unchanged. Inside the
+calculators a data conversion error is Bad_AggregateInvalidInputs (Part 13 Table 45), also in the new
+`SlopedInterpolate` overload with `useOriginalType` that they use for bounds, so an interpolated bound
+that cannot be converted back to the source type (for example 2^64 for a UInt64) gives
+Bad_AggregateInvalidInputs, not Bad_TypeMismatch.
+The list below ("Changes a client can see") is the list of behaviour changes. Each item is covered by
+the normative, data-type and server tests in `Tests/Opc.Ua.Server.Tests` (see
+`Tests/Opc.Ua.Server.Tests/Part13/README.md`), and `Part13AnnexATests` checks all 159 Annex A
+tables. `Part13Master378BehaviourTests.cs` is a regression check, not this list: it compares the
+results of a fixed matrix with the 1.5.378 output and requires a rule naming the clause for every
+difference. The matrix only covers the Annex A histories and Int32 copies of them (whole-second
+timestamps; Double, Int32 and Boolean values; a Bad_NoData first entry; passed without Annotations), four
+requests (5 s and 16 s forward, 16 s backward, ProcessingInterval 0) and the Annex A configurations
+with TreatUncertainAsBad also inverted. Changes outside these inputs (for example other data types,
+other ProcessingIntervals, Annotations, invalid configurations and MonitoredItems) do not show up there.
 
 Changes a client can see:
 
 - No result data type changes. Range and Range2 still return a Double, as in 1.5.378. Table 50
   gives them the data type of the raw values, but that would break clients, so it is not applied.
+  Delta and DeltaBounds keep the data type of the raw values (Tables 75, 78: "Same as Source"). A
+  delta that type cannot hold, a decrease of an unsigned value (Byte, UInt16, UInt32, UInt64) or an
+  overflow, is Bad_AggregateInvalidInputs (Table 45: errors attempting to perform data
+  conversions). Integer deltas are calculated exactly, not through a Double, which cannot hold
+  every Int64 or UInt64 value: an Int64 or UInt64 delta is not rounded, and one that fits (0 to
+  Int64.MaxValue) is not refused. A Float or Double delta of two finite values that overflows to
+  infinity is not their difference and is Bad_AggregateInvalidInputs as well, instead of Good with
+  an infinite value. 1.5.378 threw an exception there, and upstream master widens the result to the
+  next signed type instead. This is an interpretation: §5.4.3.27 also says that Delta "is negative
+  if the latest value is less than the earliest value", and for an unsigned source both rules
+  cannot hold.
+  Minimum2 and Maximum2 round an interpolated bound to the raw data type before the extremes are
+  selected (Tables 63, 64: "Same as Source"); a raw value is compared and returned as it is, also
+  when it has another numeric type or would not survive the conversion (an Int64 near its limit).
 - Aggregates are limited to the data types of Part 13 Table 50. The numeric aggregates
   (Interpolative, Average, TimeAverage, Total, the Minimum/Maximum/Range family, Delta, DeltaBounds,
   StandardDeviation and Variance) no longer calculate Boolean, String, DateTime or array values: an
-  interval that uses such a value is Bad_AggregateInvalidInputs, and a processed HistoryRead or a
-  MonitoredItem AggregateFilter on a variable with such a DataType is refused with
-  Bad_AggregateNotSupported. DurationInStateZero/NonZero and NumberOfTransitions also accept Boolean
-  and enumerations; the other aggregates accept every data type.
+  interval that uses such a value is Bad_AggregateInvalidInputs, wherever these calculators are
+  used. A node manager can also refuse the request for the variable before any interval is
+  calculated, with `AggregateManager.IsSupportedForDataType` (Bad_AggregateNotSupported, OPC
+  10000-11 §6.5.4.2: the Aggregate is not valid for the Node). In this repository a processed
+  HistoryRead is refused this way only by the Quickstart `ReferenceNodeManager` and
+  `TestDataNodeManager`; another node manager implements its own processed read and refuses it
+  only if it makes the same check (the `CustomNodeManager2` default returns
+  Bad_HistoryOperationUnsupported). A MonitoredItem AggregateFilter is refused this way by the node
+  managers derived from `CustomNodeManager2` that do not override `ValidateMonitoringFilter`. The
+  other node managers here do not calculate MonitoredItem aggregates: the `SampleNodeManager`-based
+  ones (for example MemoryBuffer) refuse every AggregateFilter with
+  Bad_MonitoredItemFilterUnsupported, and `CoreNodeManager` creates the item without an aggregate
+  calculator, as in 1.5.378. The check decides from the variable's DataType and ValueRank: an array
+  (ValueRank 0 or more, also when an IndexRange selects one element) is refused, and so is a
+  DataType that resolves to a built-in type the aggregate does not allow. DiagnosticInfo, or a
+  subtype of it, is not numeric either and is refused in the same way, also when the check uses the
+  server's type tree, where DiagnosticInfo is a subtype of BaseDataType. A variable of
+  BaseDataType, of a DataType the type tree does not resolve, or without a DataType is accepted,
+  and its values decide. ValueRank Any or ScalarOrOneDimension is not taken as an array: the
+  DataType decides, and an array value makes only the intervals that use it
+  Bad_AggregateInvalidInputs.
+  DurationInStateZero/NonZero and NumberOfTransitions also accept Boolean
+  and enumerations; the other aggregates accept every data type. A value the aggregate does not read
+  is not an input and does not make the interval invalid (Table 45: the value "could not be
+  derived"): Delta reads only its first and last Good values, Average, StandardDeviation and
+  Variance only the Good values, and with TreatUncertainAsBad = True no aggregate reads an Uncertain
+  value inside the interval. The raw values the bounds are calculated from are always read, except
+  where the bound is Bad_NoData because no value (or, for a Simple Bounding Value, a Bad value)
+  precedes it (§3.1.8, §3.1.9): then the value after it is not read, so an interval before the data
+  is Bad_NoData for every aggregate, whatever the data type. The intervals are checked only after a
+  non-Bad value of an unsupported data type has been queued, so data of supported types costs no
+  extra work per interval.
 - TreatUncertainAsBad does not apply to bounding values (WG answer to Mantis 11462): bounds are
   built from the non-Bad raw values, and an Uncertain raw value makes the bound
   Uncertain_DataSubNormal (§3.1.8, §3.1.9). 1.5.378 applied TreatUncertainAsBad = True to the bounds
   (§3.1.7), so Interpolative, StartBound, EndBound, DeltaBounds, TimeAverage, Total and the bounds of
   the other time-based aggregates change next to an Uncertain value. An Uncertain StartBound or
   EndBound is returned with its status (Tables 76, 77).
+- Interpolative on a Stepped variable is Uncertain_DataSubNormal when a Bad raw value lies exactly
+  on the interval start: the Bad value is skipped to calculate the Interpolated Bounding Value
+  (§3.1.8; Table 52: "Uncertain if Bad values skipped"). 1.5.378 returned Good there, although it
+  returned Uncertain for a Bad value just before the start, and for a sloped variable in both cases
+  (Annex A Historian1, 12:00:40). The other aggregates do not use stepped Interpolated Bounding Values.
 - TimeAverage and Total always use a sloped line (§5.4.3.6, §5.4.3.8) and real-valued bounds.
 - Average, Delta, StandardDeviation and Variance use Good raw values only; Minimum, Maximum and
   their ActualTime variants report an Uncertain value beyond the Good result as
@@ -83,23 +151,66 @@ Changes a client can see:
 - With TreatUncertainAsBad = True Uncertain data counts as Bad in the StatusCode calculation
   (§4.2.1.2, §5.4.3.2.1); with PercentDataGood = 100 - PercentDataBad a result is never Bad, and
   invalid PercentDataGood/PercentDataBad settings give Bad_AggregateInvalidInputs (§4.2.1.2).
-- The Partial bit is also correct for backward reads and for a shortened last interval (§5.3.3.2).
-- TimeAverage2 and Total2 leave all non-Good data out of the value, also Uncertain data with
-  TreatUncertainAsBad = False (§5.4.3.7; Tables 55, 57); without Good data the result is Bad.
+- The Partial bit is also correct for backward reads and for a shortened last interval (§5.3.3.2):
+  the "rest" of a range the ProcessingInterval does not divide evenly, when data exists beyond the
+  end time. A ProcessingInterval of at least the range gives one interval [Start, End), as 0 does
+  (Table 49), and that interval is not Partial for this reason.
+- TimeAverage2 and Total2 leave the non-Good data out of the value (§5.4.3.7). Uncertain data is
+  non-Good only with TreatUncertainAsBad = True; with False it is used and counts as Good for the
+  status, as in 1.5.378 (§5.4.3.2.1; Tables 55, 57; Mantis 6187, 6188, 6190, 6192). An interval
+  left without data to use (only Uncertain data with TreatUncertainAsBad = True) is Bad without a
+  value.
 - NumberOfTransitions does not count an Uncertain value in the interval when TreatUncertainAsBad =
-  True (§4.2.1.2, §5.4.3.24). The value before the interval is its bound ("a non-Bad value prior to
-  the interval", Table 72), so it may be Uncertain whatever TreatUncertainAsBad is (Mantis 11462).
-- The region that starts at the last raw value runs to the end of the interval (DurationGood,
-  DurationBad, PercentGood, PercentBad, DurationInState, TimeAverage2, Total2); 1.5.378 ended it
-  after 1 ms.
+  True (§4.2.1.2, §5.4.3.24), and the previous value it compares with ("a non-Bad value prior to
+  the interval", Table 72) is chosen the same way: with True the last Good value before the
+  interval. The count therefore does not depend on where the interval boundaries fall, as in Annex
+  A Historian2 to 4.
+- At the end of data the region that starts at the last raw value lasts 1 ms, one unit of the
+  time resolution (§5.4.2.4), as in 1.5.378 and Annex A (Mantis 5049). This applies to
+  DurationGood, DurationBad, PercentGood, PercentBad, DurationInState, TimeAverage2 and Total2.
 - DurationGood, DurationBad, DurationInStateZero and DurationInStateNonZero are rounded to whole
-  milliseconds, half to even (Mantis 11499: Part 13 will say that Duration values are rounded,
-  without fixing the algorithm); PercentGood and PercentBad use the unrounded durations.
-- AnnotationCount counts the Annotations in the interval (§5.4.3.20) instead of the raw values. The
-  history layer passes them with `AggregateCalculator.QueueAnnotation`; without them the result is 0.
-  An interval before the start or after the end of data is Bad_NoData (Table 68). A MonitoredItem
-  AggregateFilter with AnnotationCount is refused with Bad_AggregateNotSupported, because
-  Annotations never reach a MonitoredItem.
+  milliseconds. The WG answer to Mantis 11499 is to "clarify in Part 13 for Duration, values should
+  be rounded (without specifying the algorithm)"; half to even, the rule `TypeInfo.Cast` uses for
+  integer bounds, is this implementation's choice. Each value is rounded on its own, so
+  DurationGood + DurationBad can differ by 1 ms from the rounded total of their regions (Good 1.5 ms
+  and Bad 1.5 ms give 2 + 2). This happens only with sub-millisecond timestamps, so millisecond data
+  and Annex A are not affected, and Part 13 does not make Good + Bad a total anyway: Uncertain counts
+  for neither (Mantis 11425). PercentGood and PercentBad use the unrounded durations.
+- AnnotationCount counts the Annotations in the interval (§5.4.3.20) instead of the raw values. Only
+  the history layer has them, so it passes them with `AggregateCalculator.QueueAnnotations`, also
+  when there are none (then an interval within the data is 0). A host that does not pass them, for
+  example one that only calls `QueueRawValue`, gets Bad_AggregateNotSupported for every interval
+  (OPC 10000-11 §6.5.4.2: the Aggregate is not valid for the Node) instead of a Good 0 that looks
+  like a count. An interval before the start or after the end of data is Bad_NoData (Table 68).
+  The start and end of data are those of the raw history (§3.1.8, §3.1.9: "the first data point
+  in history"); an Annotation is metadata, not a data point (OPC 10000-11 §3.1.1), so it does not
+  move them. An Annotation before the first or after the last raw value is therefore not counted:
+  its interval is Bad_NoData. Table 68 does not say this itself; it is this implementation's
+  reading. A MonitoredItem AggregateFilter with AnnotationCount is refused with
+  Bad_AggregateNotSupported by the node managers derived from `CustomNodeManager2` (see the Table 50
+  item above), because Annotations never reach a MonitoredItem. A host that creates such an item
+  in another way gets Bad_AggregateNotSupported for every interval, as any host that does not pass
+  the Annotations.
+- A processed HistoryRead with a negative or NaN ProcessingInterval returns Bad_InvalidArgument for
+  every aggregate (Part 13 §5.4.2.2, Table 49; Part 11 §6.5.4.2 define intervals only for 0 or
+  more), as StartTime = EndTime does; before, the calculator never completed. An AggregateFilter
+  with a NaN ProcessingInterval is revised like one that is too small (to the sampling interval or
+  the minimum processing interval), as a negative one already was.
+- A ProcessingInterval too long for a DateTime (+Infinity, 1e300) is one interval, like any interval
+  of at least the range (Table 49); before, the calculator threw ArgumentOutOfRangeException.
+- The AggregateFilterResult returns the revised filter the Server uses (OPC 10000-4 Table 147):
+  the revised ProcessingInterval, StartTime and AggregateConfiguration, instead of the requested
+  values. The Server returns it for ModifyMonitoredItems, and for CreateMonitoredItems only when
+  the item is refused.
+- A durable MonitoredItem stored by an earlier version (for example 1.5.378) with an
+  AggregateFilter that CreateMonitoredItems now refuses (AnnotationCount, or an aggregate that
+  Table 50 does not allow for the variable's DataType) is not restored after an upgrade:
+  `CustomNodeManager2.RestoreMonitoredItem` checks the filter as CreateMonitoredItems does, logs a
+  warning and leaves the item out, as it does for an item whose node or attribute is no longer
+  valid. A restore cannot return a StatusCode to the client, so the item is missing after the
+  restart. Before, it was restored and returned Bad_AggregateNotSupported (AnnotationCount) or
+  Bad_AggregateInvalidInputs (Table 50) for every interval. Restored items keep their stored
+  revised filter.
 
 ## Seeded Reference Server data
 

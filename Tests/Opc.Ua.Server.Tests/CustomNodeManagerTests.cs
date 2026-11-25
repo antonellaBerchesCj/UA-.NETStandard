@@ -59,6 +59,187 @@ namespace Opc.Ua.Server.Tests
         }
 
         /// <summary>
+        /// A NaN ProcessingInterval of an AggregateFilter is revised like one that is too small: to
+        /// the sampling interval, or the minimum processing interval if that is larger. With NaN the
+        /// calculator never completes an interval, so every Write to the variable would loop. A
+        /// negative ProcessingInterval was already revised this way.
+        /// </summary>
+        [TestCase(double.NaN)]
+        [TestCase(-1000.0)]
+        public async Task ReviseAggregateFilterReplacesAnInvalidProcessingIntervalAsync(double processingInterval)
+        {
+            var fixture = new ServerFixture<StandardServer>();
+            try
+            {
+                StandardServer server = await fixture.StartAsync()
+                    .ConfigureAwait(false);
+                var nodeManager = new TestableCustomNodeManger2(server.CurrentInstance, "http://test.org/UA/Data/");
+                var filter = new ServerAggregateFilter
+                {
+                    AggregateType = ObjectIds.AggregateFunction_Average,
+                    StartTime = DateTime.UtcNow,
+                    ProcessingInterval = processingInterval,
+                    AggregateConfiguration = new AggregateConfiguration
+                    {
+                        UseServerCapabilitiesDefaults = false,
+                        PercentDataBad = 100,
+                        PercentDataGood = 100
+                    }
+                };
+
+                StatusCode error = nodeManager.CallReviseAggregateFilter(
+                    nodeManager.SystemContext,
+                    null,
+                    500,
+                    10,
+                    filter);
+
+                Assert.That(StatusCode.IsGood(error), Is.True, error.ToString());
+                Assert.That(
+                    filter.ProcessingInterval,
+                    Is.EqualTo(Math.Max(500, server.CurrentInstance.AggregateManager.MinimumProcessingInterval)));
+            }
+            finally
+            {
+                await fixture.StopAsync().ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// An infinite ProcessingInterval is kept (Part 13 Table 49: one interval) and no longer
+        /// makes the revision throw: the earliest start time, queueSize - 1 intervals before now, is
+        /// before DateTime.MinValue, so the requested start time stays.
+        /// </summary>
+        [Test]
+        public async Task ReviseAggregateFilterAcceptsAnInfiniteProcessingIntervalAsync()
+        {
+            var fixture = new ServerFixture<StandardServer>();
+            try
+            {
+                StandardServer server = await fixture.StartAsync()
+                    .ConfigureAwait(false);
+                var nodeManager = new TestableCustomNodeManger2(server.CurrentInstance, "http://test.org/UA/Data/");
+                DateTime startTime = DateTime.UtcNow;
+                var filter = new ServerAggregateFilter
+                {
+                    AggregateType = ObjectIds.AggregateFunction_Average,
+                    StartTime = startTime,
+                    ProcessingInterval = double.PositiveInfinity,
+                    AggregateConfiguration = new AggregateConfiguration
+                    {
+                        UseServerCapabilitiesDefaults = false,
+                        PercentDataBad = 100,
+                        PercentDataGood = 100
+                    }
+                };
+
+                StatusCode error = nodeManager.CallReviseAggregateFilter(
+                    nodeManager.SystemContext,
+                    null,
+                    500,
+                    10,
+                    filter);
+
+                Assert.That(StatusCode.IsGood(error), Is.True, error.ToString());
+                Assert.That(filter.ProcessingInterval, Is.EqualTo(double.PositiveInfinity));
+                Assert.That(filter.StartTime, Is.EqualTo(startTime));
+            }
+            finally
+            {
+                await fixture.StopAsync().ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// A durable MonitoredItem stored by an earlier version is restored only if its
+        /// AggregateFilter passes the checks CreateMonitoredItems makes: an aggregate that does not
+        /// support the variable's data type (Part 13 Table 50) or AnnotationCount (§5.4.3.20) is
+        /// refused with Bad_AggregateNotSupported at Create, so such an item is not restored, like an
+        /// item whose node or attribute is no longer valid. Other items are restored with their
+        /// stored revised filter.
+        /// </summary>
+        [TestCase("Double", "Average", true)]
+        [TestCase("String", "Count", true)]
+        [TestCase("String", "Average", false)]
+        [TestCase("Double", "AnnotationCount", false)]
+        public async Task RestoreMonitoredItemChecksTheAggregateFilterAsync(
+            string dataTypeName,
+            string aggregateName,
+            bool restored)
+        {
+            var fixture = new ServerFixture<StandardServer>();
+            try
+            {
+                StandardServer server = await fixture.StartAsync()
+                    .ConfigureAwait(false);
+                const string ns = "http://test.org/UA/Data/";
+                var nodeManager = new TestableCustomNodeManger2(server.CurrentInstance, ns);
+                ushort namespaceIndex = (ushort)server.CurrentInstance.NamespaceUris.GetIndex(ns);
+
+                var variable = new BaseDataVariableState(null)
+                {
+                    NodeId = new NodeId("RestoreAggregate_" + dataTypeName, namespaceIndex),
+                    BrowseName = new QualifiedName("RestoreAggregate_" + dataTypeName, namespaceIndex),
+                    DataType = dataTypeName == "String" ? DataTypeIds.String : DataTypeIds.Double,
+                    ValueRank = ValueRanks.Scalar
+                };
+                var handle = new NodeHandle(variable.NodeId, variable);
+
+                var aggregateId = (NodeId)typeof(ObjectIds)
+                    .GetField("AggregateFunction_" + aggregateName)
+                    .GetValue(null);
+                var configuration = new AggregateConfiguration
+                {
+                    UseServerCapabilitiesDefaults = false,
+                    PercentDataBad = 100,
+                    PercentDataGood = 100
+                };
+                DateTime startTime = DateTime.UtcNow;
+                var storedItem = new StoredMonitoredItem
+                {
+                    Id = 1,
+                    SubscriptionId = 1,
+                    NodeId = variable.NodeId,
+                    AttributeId = Attributes.Value,
+                    MonitoringMode = MonitoringMode.Reporting,
+                    TimestampsToReturn = TimestampsToReturn.Both,
+                    SamplingInterval = 1000,
+                    QueueSize = 10,
+                    DiscardOldest = true,
+                    TypeMask = MonitoredItemTypeMask.DataChange,
+                    OriginalFilter = new AggregateFilter
+                    {
+                        AggregateType = aggregateId,
+                        StartTime = startTime,
+                        ProcessingInterval = 1000,
+                        AggregateConfiguration = configuration
+                    },
+                    FilterToUse = new ServerAggregateFilter
+                    {
+                        AggregateType = aggregateId,
+                        StartTime = startTime,
+                        ProcessingInterval = 1000,
+                        AggregateConfiguration = configuration,
+                        Stepped = false
+                    }
+                };
+
+                bool result = nodeManager.CallRestoreMonitoredItem(
+                    nodeManager.SystemContext,
+                    handle,
+                    storedItem,
+                    out IMonitoredItem monitoredItem);
+
+                Assert.That(result, Is.EqualTo(restored));
+                Assert.That(monitoredItem, restored ? Is.Not.Null : Is.Null);
+            }
+            finally
+            {
+                await fixture.StopAsync().ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
         /// Tests the Predefined Nodes methods with multiple threads
         /// </summary>
         [Test]
@@ -250,6 +431,25 @@ namespace Opc.Ua.Server.Tests
         }
 
         public new NodeIdDictionary<NodeState> PredefinedNodes => base.PredefinedNodes;
+
+        public StatusCode CallReviseAggregateFilter(
+            ServerSystemContext context,
+            NodeHandle handle,
+            double samplingInterval,
+            uint queueSize,
+            ServerAggregateFilter filterToUse)
+        {
+            return ReviseAggregateFilter(context, handle, samplingInterval, queueSize, filterToUse);
+        }
+
+        public bool CallRestoreMonitoredItem(
+            ServerSystemContext context,
+            NodeHandle handle,
+            IStoredMonitoredItem storedMonitoredItem,
+            out IMonitoredItem monitoredItem)
+        {
+            return RestoreMonitoredItem(context, handle, storedMonitoredItem, null, out monitoredItem);
+        }
 
         public new virtual void AddPredefinedNode(ISystemContext context, NodeState node)
         {

@@ -3718,6 +3718,35 @@ namespace Opc.Ua.Server
                 return false;
             }
 
+            // an AggregateFilter is checked again as CreateMonitoredItems checks it: an item stored by
+            // an earlier version can use an aggregate that is not valid for the node (Part 13 Table 50,
+            // §5.4.3.20; OPC 10000-11 §6.5.4.2). Such an item is not restored, like an item whose node
+            // or attribute is no longer valid. Only the StatusCode is used: the item keeps its stored
+            // revised filter.
+            if ((storedMonitoredItem.OriginalFilter ?? storedMonitoredItem.FilterToUse) is AggregateFilter storedAggregateFilter)
+            {
+                StatusCode error = ValidateMonitoringFilter(
+                    context,
+                    handle,
+                    storedMonitoredItem.AttributeId,
+                    storedMonitoredItem.SamplingInterval,
+                    storedMonitoredItem.QueueSize,
+                    new ExtensionObject(storedAggregateFilter),
+                    out _,
+                    out _,
+                    out _);
+
+                if (StatusCode.IsBad(error))
+                {
+                    m_logger.LogWarning(
+                        "MonitoredItem {MonitoredItemId} for {NodeId} not restored: its AggregateFilter is refused with {StatusCode}.",
+                        storedMonitoredItem.Id,
+                        storedMonitoredItem.NodeId,
+                        error);
+                    return false;
+                }
+            }
+
             // put an upper limit on queue size.
             storedMonitoredItem.QueueSize = SubscriptionManager.CalculateRevisedQueueSize(
                 storedMonitoredItem.IsDurable,
@@ -4190,11 +4219,13 @@ namespace Opc.Ua.Server
                     return error;
                 }
 
+                // OPC 10000-4 AggregateFilterResult: the revised values are the ones the Server uses,
+                // i.e. those of the revised filter, not the requested ones.
                 var aggregateFilterResult = new AggregateFilterResult
                 {
-                    RevisedProcessingInterval = aggregateFilter.ProcessingInterval,
-                    RevisedStartTime = aggregateFilter.StartTime,
-                    RevisedAggregateConfiguration = aggregateFilter.AggregateConfiguration
+                    RevisedProcessingInterval = revisedFilter.ProcessingInterval,
+                    RevisedStartTime = revisedFilter.StartTime,
+                    RevisedAggregateConfiguration = revisedFilter.AggregateConfiguration
                 };
 
                 filterToUse = revisedFilter;
@@ -4274,7 +4305,10 @@ namespace Opc.Ua.Server
             uint queueSize,
             ServerAggregateFilter filterToUse)
         {
-            if (filterToUse.ProcessingInterval < samplingInterval)
+            // a NaN ProcessingInterval is revised like one that is too small (a negative one already
+            // is): with NaN the calculator never completes an interval, so every Write would loop.
+            if (double.IsNaN(filterToUse.ProcessingInterval) ||
+                filterToUse.ProcessingInterval < samplingInterval)
             {
                 filterToUse.ProcessingInterval = samplingInterval;
             }
@@ -4284,8 +4318,13 @@ namespace Opc.Ua.Server
                 filterToUse.ProcessingInterval = Server.AggregateManager.MinimumProcessingInterval;
             }
 
-            DateTime earliestStartTime = DateTime.UtcNow.AddMilliseconds(
-                -(queueSize - 1) * filterToUse.ProcessingInterval);
+            // the queue can hold queueSize - 1 intervals before now; a look-back too long for a
+            // DateTime (e.g. an infinite ProcessingInterval) has no earliest start time.
+            DateTime now = DateTime.UtcNow;
+            double lookBack = (queueSize - 1) * filterToUse.ProcessingInterval;
+            DateTime earliestStartTime = lookBack >= (now - DateTime.MinValue).TotalMilliseconds
+                ? DateTime.MinValue
+                : now.AddMilliseconds(-lookBack);
 
             if (earliestStartTime > filterToUse.StartTime)
             {
