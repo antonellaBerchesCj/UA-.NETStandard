@@ -67,6 +67,14 @@ calculators a data conversion error is Bad_AggregateInvalidInputs (Part 13 Table
 `SlopedInterpolate` overload with `useOriginalType` that they use for bounds, so an interpolated bound
 that cannot be converted back to the source type (for example 2^64 for a UInt64) gives
 Bad_AggregateInvalidInputs, not Bad_TypeMismatch.
+Custom calculators, that is classes derived from `AggregateCalculator` or from one of the standard
+calculators, keep the 1.5.378 meaning of the protected members they build on (for example `Stepped`,
+`UpdateSlice`, `GetSimpleBound`, `GetValuesWithSimpleBounds`, `GetRegionsInValueSet`, the
+value-based and time-based status calculations and the `Compute...` methods) and of the checks of
+`GetProcessedValue`: the OPC 10000-13 rules and checks below apply to the standard calculators,
+which use them through private members, so a custom calculator does not change its results
+silently. A data conversion error in any calculator gives Bad_AggregateInvalidInputs for the
+interval instead of an exception, and is logged at Debug.
 The list below ("Changes a client can see") is the list of behaviour changes. Each item is covered by
 the normative, data-type and server tests in `Tests/Opc.Ua.Server.Tests` (see
 `Tests/Opc.Ua.Server.Tests/Part13/README.md`), and `Part13AnnexATests` checks all 159 Annex A
@@ -96,6 +104,10 @@ Changes a client can see:
   Minimum2 and Maximum2 round an interpolated bound to the raw data type before the extremes are
   selected (Tables 63, 64: "Same as Source"); a raw value is compared and returned as it is, also
   when it has another numeric type or would not survive the conversion (an Int64 near its limit).
+  Minimum, Maximum, their ActualTime variants and Minimum2/Maximum2 return a raw minimum or
+  maximum as it is, in its own data type (Tables 58-61, 63, 64), and compare integer raw values
+  exactly: a Double cannot hold every Int64 or UInt64 value, so 1.5.378 rounded such a value above
+  2^53 and refused one at the limit (Bad_AggregateInvalidInputs).
 - Aggregates are limited to the data types of Part 13 Table 50. The numeric aggregates
   (Interpolative, Average, TimeAverage, Total, the Minimum/Maximum/Range family, Delta, DeltaBounds,
   StandardDeviation and Variance) no longer calculate Boolean, String, DateTime or array values: an
@@ -143,6 +155,15 @@ Changes a client can see:
   returned Uncertain for a Bad value just before the start, and for a sloped variable in both cases
   (Annex A Historian1, 12:00:40). The other aggregates do not use stepped Interpolated Bounding Values.
 - TimeAverage and Total always use a sloped line (§5.4.3.6, §5.4.3.8) and real-valued bounds.
+- With UseSlopedExtrapolation = True, two last values with the same timestamp do not define a
+  line: the later one is extended, as when only one value is found before the timestamp
+  (SteppedExtrapolation, §3.1.8), Uncertain_DataSubNormal. Before, TimeAverage, Total and
+  Interpolative returned infinity, NaN or no value with a non-Bad status there.
+- A series with a non-Bad non-numeric value (Boolean, String) is calculated with stepped
+  interpolation by the aggregates that accept such values, because only numbers can be
+  interpolated with a sloped line (§3.1.5). A Bad value does not count: its value is not used
+  (§3.1.7). The calculator only sees the values; the Stepped of the variable is the one the host
+  passes, from the HA Configuration.
 - Average, Delta, StandardDeviation and Variance use Good raw values only; Minimum, Maximum and
   their ActualTime variants report an Uncertain value beyond the Good result as
   Uncertain_DataSubNormal with the Calculated bit (Tables 58-62).
@@ -159,7 +180,8 @@ Changes a client can see:
   non-Good only with TreatUncertainAsBad = True; with False it is used and counts as Good for the
   status, as in 1.5.378 (§5.4.3.2.1; Tables 55, 57; Mantis 6187, 6188, 6190, 6192). An interval
   left without data to use (only Uncertain data with TreatUncertainAsBad = True) is Bad without a
-  value.
+  value. A Good sample without a value cannot be used either: an interval that holds only such
+  data is Bad_NoData, as for TimeAverage and Average.
 - NumberOfTransitions does not count an Uncertain value in the interval when TreatUncertainAsBad =
   True (§4.2.1.2, §5.4.3.24), and the previous value it compares with ("a non-Bad value prior to
   the interval", Table 72) is chosen the same way: with True the last Good value before the
@@ -198,6 +220,10 @@ Changes a client can see:
   the minimum processing interval), as a negative one already was.
 - A ProcessingInterval too long for a DateTime (+Infinity, 1e300) is one interval, like any interval
   of at least the range (Table 49); before, the calculator threw ArgumentOutOfRangeException.
+- A MonitoredItem interval that Publish closes before the next sample arrives is calculated with
+  the data available then: no data exists after the last raw value (§5.4.2.4), so the region of
+  that value lasts 1 ms and the interval is Partial. Its value can differ from the one calculated
+  after a later sample; on all-Good data its status is Good in both cases.
 - The AggregateFilterResult returns the revised filter the Server uses (OPC 10000-4 Table 147):
   the revised ProcessingInterval, StartTime and AggregateConfiguration, instead of the requested
   values. The Server returns it for ModifyMonitoredItems, and for CreateMonitoredItems only when

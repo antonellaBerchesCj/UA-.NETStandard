@@ -117,7 +117,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculates the Delta aggregate for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeDelta(TimeSlice slice)
+        {
+            return UsesPart13Rules
+                ? ComputeDeltaPart13(slice)
+                : ComputeDeltaMaster378(slice);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeDelta, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeDeltaPart13(TimeSlice slice)
         {
             // get the values in the slice.
             List<DataValue> values = GetValues(slice);
@@ -218,9 +233,129 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The 1.5.378 implementation of ComputeDelta, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeDeltaMaster378(TimeSlice slice)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValues(slice);
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            double startValue = double.NaN;
+            TypeInfo originalType = null;
+            bool badDataSkipped = false;
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                // find start value.
+                DataValue start = values[ii];
+
+                if (IsGood(start))
+                {
+                    try
+                    {
+                        startValue = CastToDouble(start);
+                        originalType = start.WrappedValue.TypeInfo;
+                        break;
+                    }
+                    catch (Exception)
+                    {
+                        startValue = double.NaN;
+                    }
+                }
+
+                badDataSkipped = true;
+            }
+
+            double endValue = double.NaN;
+
+            for (int ii = values.Count - 1; ii >= 0; ii--)
+            {
+                // find end value.
+                DataValue end = values[ii];
+
+                if (IsGood(end))
+                {
+                    try
+                    {
+                        endValue = CastToDouble(end);
+                        break;
+                    }
+                    catch (Exception)
+                    {
+                        endValue = double.NaN;
+                    }
+
+                    break;
+                }
+
+                badDataSkipped = true;
+            }
+
+            // check if no good data.
+            if (double.IsNaN(startValue) || double.IsNaN(endValue))
+            {
+                return GetNoDataValue(slice);
+            }
+
+            var value = new DataValue
+            {
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+
+            // set status code.
+            if (badDataSkipped)
+            {
+                value.StatusCode = StatusCodes.UncertainDataSubNormal;
+            }
+
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+
+            // calculate delta.
+            double delta = endValue - startValue;
+
+            if (originalType != null && originalType.BuiltInType != BuiltInType.Double)
+            {
+                object delta2 = TypeInfo.Cast(
+                    delta,
+                    TypeInfo.Scalars.Double,
+                    originalType.BuiltInType);
+                value.WrappedValue = new Variant(delta2, originalType);
+            }
+            else
+            {
+                value.WrappedValue = new Variant(delta, TypeInfo.Scalars.Double);
+            }
+
+            // return result.
+            return value;
+        }
+
+        /// <summary>
         /// Calculate the Start2 and End2 aggregates for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeStartEnd2(TimeSlice slice, bool returnEnd)
+        {
+            return UsesPart13Rules
+                ? ComputeStartEnd2Part13(slice, returnEnd)
+                : ComputeStartEnd2Master378(slice, returnEnd);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeStartEnd2, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeStartEnd2Part13(TimeSlice slice, bool returnEnd)
         {
             // get the values in the slice.
             List<DataValue> values = GetValuesWithSimpleBounds(slice);
@@ -252,6 +387,52 @@ namespace Opc.Ua.Server
             // ("Bound Uncertain: Same as bound"). TreatUncertainAsBad does not apply to bounds
             // (Mantis 11462).
             if (!IsBoundCandidate(value))
+            {
+                value.StatusCode = StatusCodes.BadNoData;
+            }
+
+            if (returnEnd)
+            {
+                value.SourceTimestamp = GetTimestamp(slice);
+                value.ServerTimestamp = GetTimestamp(slice);
+
+                if (StatusCode.IsNotBad(value.StatusCode))
+                {
+                    value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+                }
+            }
+
+            return value;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of ComputeStartEnd2, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeStartEnd2Master378(TimeSlice slice, bool returnEnd)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValuesWithSimpleBounds(slice);
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            DataValue value;
+
+            // return start bound.
+            if ((!returnEnd && !TimeFlowsBackward) || (returnEnd && TimeFlowsBackward))
+            {
+                value = values[0];
+            }
+            // return end bound.
+            else
+            {
+                value = values[^1];
+            }
+
+            if (!IsGood(value))
             {
                 value.StatusCode = StatusCodes.BadNoData;
             }
@@ -341,7 +522,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculates the Delta2 aggregate for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeDelta2(TimeSlice slice)
+        {
+            return UsesPart13Rules
+                ? ComputeDelta2Part13(slice)
+                : ComputeDelta2Master378(slice);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeDelta2, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeDelta2Part13(TimeSlice slice)
         {
             // the bounds as Double values; they are converted to the source type below.
             DataValue start = GetSimpleBound(slice.StartTime, slice, useOriginalType: false);
@@ -413,6 +609,92 @@ namespace Opc.Ua.Server
                     RoundToSourceType(startValue, originalType);
 
                 value.WrappedValue = CreateDeltaValue(delta, startValue, endValue, originalType);
+            }
+
+            // return result.
+            return value;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of ComputeDelta2, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeDelta2Master378(TimeSlice slice)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValuesWithSimpleBounds(slice);
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            DataValue start = values[0];
+            DataValue end = values[^1];
+
+            // check for bad bounds.
+            if (!IsGood(start) || !IsGood(end))
+            {
+                return GetNoDataValue(slice);
+            }
+
+            TypeInfo originalType = default;
+
+            // convert to doubles.
+            double startValue;
+            try
+            {
+                startValue = CastToDouble(start);
+                originalType = start.WrappedValue.TypeInfo;
+            }
+            catch (Exception)
+            {
+                startValue = double.NaN;
+            }
+
+            double endValue;
+            try
+            {
+                endValue = CastToDouble(end);
+            }
+            catch (Exception)
+            {
+                endValue = double.NaN;
+            }
+
+            // check for bad bounds.
+            if (double.IsNaN(startValue) || double.IsNaN(endValue))
+            {
+                return GetNoDataValue(slice);
+            }
+
+            var value = new DataValue
+            {
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+
+            if (!IsGood(start) || !IsGood(end))
+            {
+                value.StatusCode = StatusCodes.UncertainDataSubNormal;
+            }
+
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+
+            // calculate delta.
+            double delta = endValue - startValue;
+
+            if (originalType != null && originalType.BuiltInType != BuiltInType.Double)
+            {
+                object delta2 = TypeInfo.Cast(
+                    delta,
+                    TypeInfo.Scalars.Double,
+                    originalType.BuiltInType);
+                value.WrappedValue = new Variant(delta2, originalType);
+            }
+            else
+            {
+                value.WrappedValue = new Variant(delta, TypeInfo.Scalars.Double);
             }
 
             // return result.

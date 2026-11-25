@@ -231,7 +231,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculates sample or population standard deviation/variance for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeStdDev(TimeSlice slice, bool includeBounds, int valueType)
+        {
+            return UsesPart13Rules
+                ? ComputeStdDevPart13(slice, includeBounds, valueType)
+                : ComputeStdDevMaster378(slice, includeBounds, valueType);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeStdDev, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeStdDevPart13(TimeSlice slice, bool includeBounds, int valueType)
         {
             // Part 13 defines these over good raw values in the interval, without bounds.
             List<DataValue> values = GetValues(slice);
@@ -251,6 +266,115 @@ namespace Opc.Ua.Server
                 // Part 13 §5.4.3.37-40: only Good raw values, whatever TreatUncertainAsBad is
                 // (Mantis 3301, 11495).
                 if (StatusCode.IsGood(values[ii].StatusCode))
+                {
+                    try
+                    {
+                        double sample = CastToDouble(values[ii]);
+                        xData.Add(sample);
+                        sum += sample;
+                    }
+                    catch (Exception)
+                    {
+                        nonGoodDataExists = true;
+                    }
+                }
+                else
+                {
+                    nonGoodDataExists = true;
+                }
+            }
+
+            // check if no good data.
+            if (xData.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            double average = sum / xData.Count;
+
+            // calculate variance.
+            double variance = 0;
+
+            for (int ii = 0; ii < xData.Count; ii++)
+            {
+                double error = xData[ii] - average;
+                variance += error * error;
+            }
+
+            if (includeBounds)
+            {
+                // Spec part 13 v105 section 5.4.3.37 and subsequent
+                if (xData.Count <= 1)
+                {
+                    variance = 0;
+                }
+                else
+                {
+                    variance /= xData.Count - 1;
+                }
+            }
+            // use the population variance if bounds are not included.
+            else
+            {
+                variance /= xData.Count;
+            }
+
+            // select the result.
+            double result = 0;
+
+            switch (valueType)
+            {
+                case 1:
+                    result = Math.Sqrt(variance);
+                    break;
+                case 2:
+                    result = variance;
+                    break;
+                default:
+                    Debug.Fail($"Unexpected value type {valueType}");
+                    break;
+            }
+
+            // set the timestamp and status.
+            var value = new DataValue
+            {
+                WrappedValue = new Variant(result, TypeInfo.Scalars.Double),
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+
+            if (nonGoodDataExists)
+            {
+                value.StatusCode = StatusCodes.UncertainDataSubNormal;
+            }
+
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+
+            // return result.
+            return value;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of ComputeStdDev, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeStdDevMaster378(TimeSlice slice, bool includeBounds, int valueType)
+        {
+            // Part 13 defines these over good raw values in the interval, without bounds.
+            List<DataValue> values = GetValues(slice);
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            var xData = new List<double>();
+            double sum = 0;
+            bool nonGoodDataExists = false;
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                if (IsGood(values[ii]))
                 {
                     try
                     {

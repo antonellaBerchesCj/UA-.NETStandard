@@ -29,6 +29,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace Opc.Ua.Server
 {
@@ -101,7 +102,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculate the Minimum, Maximum, MinimumActualTime and MaximumActualTime aggregates for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeMinMax(TimeSlice slice, int valueType, bool returnActualTime)
+        {
+            return UsesPart13Rules
+                ? ComputeMinMaxPart13(slice, valueType, returnActualTime)
+                : ComputeMinMaxMaster378(slice, valueType, returnActualTime);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeMinMax, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeMinMaxPart13(TimeSlice slice, int valueType, bool returnActualTime)
         {
             // get the values in the slice.
             List<DataValue> values = GetValues(slice);
@@ -122,6 +138,8 @@ namespace Opc.Ua.Server
 
             TypeInfo minimumOriginalType = null;
             TypeInfo maximumOriginalType = null;
+            DataValue minimumGoodRaw = null;
+            DataValue maximumGoodRaw = null;
 
             bool badValuesExist = false;
             bool duplicatesMinimumsExist = false;
@@ -170,31 +188,33 @@ namespace Opc.Ua.Server
                 }
 
                 // check for new minimum.
-                if (minimumGoodValue > currentValue)
+                if (IsSmaller(values[ii], currentValue, minimumGoodRaw, minimumGoodValue))
                 {
                     minimumGoodValue = currentValue;
+                    minimumGoodRaw = values[ii];
                     minimumGoodTimestamp = currentTime;
                     minimumOriginalType = values[ii].WrappedValue.TypeInfo;
                     duplicatesMinimumsExist = false;
                     goodValueExists = true;
                 }
                 // check for duplicate minimums.
-                else if (minimumGoodValue == currentValue)
+                else if (IsSame(values[ii], currentValue, minimumGoodRaw, minimumGoodValue))
                 {
                     duplicatesMinimumsExist = true;
                 }
 
                 // check for new maximum.
-                if (maximumGoodValue < currentValue)
+                if (IsLarger(values[ii], currentValue, maximumGoodRaw, maximumGoodValue))
                 {
                     maximumGoodValue = currentValue;
+                    maximumGoodRaw = values[ii];
                     maximumGoodTimestamp = currentTime;
                     maximumOriginalType = values[ii].WrappedValue.TypeInfo;
                     duplicatesMaximumsExist = false;
                     goodValueExists = true;
                 }
                 // check for duplicate maximums.
-                else if (maximumGoodValue == currentValue)
+                else if (IsSame(values[ii], currentValue, maximumGoodRaw, maximumGoodValue))
                 {
                     duplicatesMaximumsExist = true;
                 }
@@ -263,6 +283,208 @@ namespace Opc.Ua.Server
                     statusCode.AggregateBits | AggregateBits.MultipleValues);
             }
 
+            // a raw minimum or maximum is returned as it is, in its own data type (Tables 58 to 61:
+            // Raw data type): converting it through a Double would round an Int64 or UInt64 value
+            // above 2^53 and refuse one near the limit. Range is calculated (a Double, as in 1.5.378).
+            DataValue processedRaw = valueType == 1 ? minimumGoodRaw : valueType == 2 ? maximumGoodRaw : null;
+
+            // convert back to original datatype.
+            if (processedRaw != null)
+            {
+                processedType = processedRaw.WrappedValue.TypeInfo;
+            }
+            else if (processedType != null && processedType.BuiltInType != BuiltInType.Double)
+            {
+                processedValue = TypeInfo.Cast(
+                    processedValue,
+                    TypeInfo.Scalars.Double,
+                    processedType.BuiltInType);
+            }
+            else
+            {
+                processedType = TypeInfo.Scalars.Double;
+            }
+
+            // create processed value.
+            var value = new DataValue
+            {
+                WrappedValue = processedRaw != null ? processedRaw.WrappedValue : new Variant(processedValue, processedType),
+                StatusCode = statusCode
+            };
+
+            if (returnActualTime)
+            {
+                value.SourceTimestamp = processedTimestamp;
+                value.ServerTimestamp = processedTimestamp;
+            }
+            else
+            {
+                value.SourceTimestamp = GetTimestamp(slice);
+                value.ServerTimestamp = GetTimestamp(slice);
+            }
+
+            return value;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of ComputeMinMax, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeMinMaxMaster378(TimeSlice slice, int valueType, bool returnActualTime)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValues(slice);
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            double minimumGoodValue = double.MaxValue;
+            double minimumUncertainValue = double.MaxValue;
+            double maximumGoodValue = double.MinValue;
+            double maximumUncertainValue = double.MinValue;
+
+            DateTime minimumGoodTimestamp = DateTime.MinValue;
+            DateTime maximumGoodTimestamp = DateTime.MinValue;
+
+            TypeInfo minimumOriginalType = null;
+            TypeInfo maximumOriginalType = null;
+
+            bool badValuesExist = false;
+            bool duplicatesMinimumsExist = false;
+            bool duplicatesMaximumsExist = false;
+            bool goodValueExists = false;
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                DateTime currentTime = values[ii].SourceTimestamp;
+                StatusCode currentStatus = values[ii].StatusCode;
+
+                // ignore bad values.
+                if (!IsGood(values[ii]))
+                {
+                    badValuesExist = true;
+                    continue;
+                }
+
+                double currentValue;
+                // convert to double.
+                try
+                {
+                    currentValue = CastToDouble(values[ii]);
+                }
+                catch (Exception)
+                {
+                    badValuesExist = true;
+                    continue;
+                }
+
+                // check for uncertain.
+                if (StatusCode.IsUncertain(currentStatus))
+                {
+                    if (minimumUncertainValue > currentValue)
+                    {
+                        minimumUncertainValue = currentValue;
+                    }
+
+                    if (maximumUncertainValue < currentValue)
+                    {
+                        maximumUncertainValue = currentValue;
+                    }
+
+                    continue;
+                }
+
+                // check for new minimum.
+                if (minimumGoodValue > currentValue)
+                {
+                    minimumGoodValue = currentValue;
+                    minimumGoodTimestamp = currentTime;
+                    minimumOriginalType = values[ii].WrappedValue.TypeInfo;
+                    duplicatesMinimumsExist = false;
+                    goodValueExists = true;
+                }
+                // check for duplicate minimums.
+                else if (minimumGoodValue == currentValue)
+                {
+                    duplicatesMinimumsExist = true;
+                }
+
+                // check for new maximum.
+                if (maximumGoodValue < currentValue)
+                {
+                    maximumGoodValue = currentValue;
+                    maximumGoodTimestamp = currentTime;
+                    maximumOriginalType = values[ii].WrappedValue.TypeInfo;
+                    duplicatesMaximumsExist = false;
+                    goodValueExists = true;
+                }
+                // check for duplicate maximums.
+                else if (maximumGoodValue == currentValue)
+                {
+                    duplicatesMaximumsExist = true;
+                }
+            }
+
+            // check if at least one good value exists.
+            if (!goodValueExists)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            // set the status code.
+            StatusCode statusCode = StatusCodes.Good;
+
+            // uncertain if any bad values exist.
+            if (badValuesExist)
+            {
+                statusCode = StatusCodes.UncertainDataSubNormal;
+            }
+
+            // determine the calculated value to return.
+            object processedValue = null;
+            TypeInfo processedType = default;
+            DateTime processedTimestamp = DateTime.MinValue;
+            bool duplicatesExist = false;
+
+            if (valueType == 1)
+            {
+                processedValue = minimumGoodValue;
+                processedTimestamp = minimumGoodTimestamp;
+                processedType = minimumOriginalType;
+                _ = minimumGoodValue > minimumUncertainValue;
+                duplicatesExist = duplicatesMinimumsExist;
+            }
+            else if (valueType == 2)
+            {
+                processedValue = maximumGoodValue;
+                processedTimestamp = maximumGoodTimestamp;
+                processedType = maximumOriginalType;
+                _ = maximumGoodValue < maximumUncertainValue;
+                duplicatesExist = duplicatesMaximumsExist;
+            }
+            else if (valueType == 3)
+            {
+                processedValue = Math.Abs(maximumGoodValue - minimumGoodValue);
+                processedType = TypeInfo.Scalars.Double;
+                _ = maximumGoodValue < maximumUncertainValue ||
+                    minimumGoodValue > minimumUncertainValue;
+            }
+
+            // set calculated if not returning actual time and value is not at the start time.
+            if (!returnActualTime && processedTimestamp != GetTimestamp(slice))
+            {
+                statusCode = statusCode.SetAggregateBits(AggregateBits.Calculated);
+            }
+
+            // set the multiple values flags.
+            if (duplicatesExist)
+            {
+                statusCode = statusCode.SetAggregateBits(
+                    statusCode.AggregateBits | AggregateBits.MultipleValues);
+            }
+
             // convert back to original datatype.
             if (processedType != null && processedType.BuiltInType != BuiltInType.Double)
             {
@@ -300,7 +522,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculate the Minimum2, Maximum2, MinimumActualTime2, MaximumActualTime2 and Range2 aggregates for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeMinMax2(TimeSlice slice, int valueType, bool returnActualTime)
+        {
+            return UsesPart13Rules
+                ? ComputeMinMax2Part13(slice, valueType, returnActualTime)
+                : ComputeMinMax2Master378(slice, valueType, returnActualTime);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeMinMax2, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeMinMax2Part13(TimeSlice slice, int valueType, bool returnActualTime)
         {
             // get the values in the slice.
             List<DataValue> values = GetValuesWithSimpleBounds(slice);
@@ -322,6 +559,8 @@ namespace Opc.Ua.Server
 
             TypeInfo minimumOriginalType = default;
             TypeInfo maximumOriginalType = default;
+            DataValue minimumGoodRaw = null;
+            DataValue maximumGoodRaw = null;
             // the source data type: a real raw sample of the slice (bounds may be interpolated -->
             // Double), else any raw value of the variable (an interval holding only bounds).
             TypeInfo rawOriginalType = GetSourceDataType(values);
@@ -376,9 +615,10 @@ namespace Opc.Ua.Server
                 }
 
                 // check for new minimum.
-                if (minimumGoodValue > currentValue)
+                if (IsSmaller(values[ii], currentValue, minimumGoodRaw, minimumGoodValue))
                 {
                     minimumGoodValue = currentValue;
+                    minimumGoodRaw = calculatedBound ? null : values[ii];
                     minimumGoodTimestamp = currentTime;
                     minimumGoodStatusCode = currentStatus;
                     minimumOriginalType = values[ii].WrappedValue.TypeInfo;
@@ -387,15 +627,16 @@ namespace Opc.Ua.Server
                     goodValueExists = true;
                 }
                 // check for duplicate minimums.
-                else if (minimumGoodValue == currentValue)
+                else if (IsSame(values[ii], currentValue, minimumGoodRaw, minimumGoodValue))
                 {
                     duplicatesMinimumsExist = true;
                 }
 
                 // check for new maximum.
-                if (maximumGoodValue < currentValue)
+                if (IsLarger(values[ii], currentValue, maximumGoodRaw, maximumGoodValue))
                 {
                     maximumGoodValue = currentValue;
+                    maximumGoodRaw = calculatedBound ? null : values[ii];
                     maximumGoodTimestamp = currentTime;
                     maximumGoodStatusCode = currentStatus;
                     maximumOriginalType = values[ii].WrappedValue.TypeInfo;
@@ -404,7 +645,7 @@ namespace Opc.Ua.Server
                     goodValueExists = true;
                 }
                 // check for duplicate maximums.
-                else if (maximumGoodValue == currentValue)
+                else if (IsSame(values[ii], currentValue, maximumGoodRaw, maximumGoodValue))
                 {
                     duplicatesMaximumsExist = true;
                 }
@@ -481,6 +722,225 @@ namespace Opc.Ua.Server
             if (valueType != 3 && (processedType == null || processedFromBound) && rawOriginalType != null)
             {
                 processedType = rawOriginalType;
+            }
+
+            // a raw minimum or maximum is returned as it is (Tables 63, 64: Raw, "If a raw value is
+            // the Minimum"): converting it through a Double would round an Int64 or UInt64 value
+            // above 2^53 and refuse one near the limit. A calculated bound is converted to the
+            // source type; Range2 is calculated (a Double, as in 1.5.378).
+            DataValue processedRaw = valueType == 1 ? minimumGoodRaw : valueType == 2 ? maximumGoodRaw : null;
+
+            // convert back to original datatype.
+            if (processedRaw != null)
+            {
+                processedType = processedRaw.WrappedValue.TypeInfo;
+            }
+            else if (processedType != null && processedType.BuiltInType != BuiltInType.Double)
+            {
+                processedValue = TypeInfo.Cast(
+                    processedValue,
+                    TypeInfo.Scalars.Double,
+                    processedType.BuiltInType);
+            }
+            else
+            {
+                processedType = TypeInfo.Scalars.Double;
+            }
+
+            // create processed value.
+            var value = new DataValue
+            {
+                WrappedValue = processedRaw != null ? processedRaw.WrappedValue : new Variant(processedValue, processedType),
+                StatusCode = GetTimeBasedStatusCode(slice, values, statusCode)
+            };
+
+            // zero value if status is bad.
+            if (StatusCode.IsBad(value.StatusCode))
+            {
+                value.WrappedValue = Variant.Null;
+            }
+
+            if (returnActualTime)
+            {
+                // calculate effective time if end bound is used.
+                if (TimeFlowsBackward)
+                {
+                    if (processedTimestamp == slice.StartTime)
+                    {
+                        processedTimestamp = processedTimestamp.AddMilliseconds(+1);
+                        value.StatusCode = value.StatusCode.SetAggregateBits(
+                            value.StatusCode.AggregateBits | AggregateBits.Interpolated);
+                    }
+                }
+                else if (processedTimestamp == slice.EndTime)
+                {
+                    processedTimestamp = processedTimestamp.AddMilliseconds(-1);
+                    value.StatusCode = value.StatusCode.SetAggregateBits(
+                        value.StatusCode.AggregateBits | AggregateBits.Interpolated);
+                }
+
+                value.SourceTimestamp = processedTimestamp;
+                value.ServerTimestamp = processedTimestamp;
+            }
+            else
+            {
+                value.SourceTimestamp = GetTimestamp(slice);
+                value.ServerTimestamp = GetTimestamp(slice);
+            }
+
+            return value;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of ComputeMinMax2, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeMinMax2Master378(TimeSlice slice, int valueType, bool returnActualTime)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValuesWithSimpleBounds(slice);
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            double minimumGoodValue = double.MaxValue;
+            double maximumGoodValue = double.MinValue;
+
+            DateTime minimumGoodTimestamp = DateTime.MinValue;
+            DateTime maximumGoodTimestamp = DateTime.MinValue;
+
+            StatusCode minimumGoodStatusCode = StatusCodes.Good;
+            StatusCode maximumGoodStatusCode = StatusCodes.Good;
+
+            TypeInfo minimumOriginalType = default;
+            TypeInfo maximumOriginalType = default;
+
+            bool duplicatesMinimumsExist = false;
+            bool duplicatesMaximumsExist = false;
+            bool goodValueExists = false;
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                DateTime currentTime = values[ii].SourceTimestamp;
+                StatusCode currentStatus = values[ii].StatusCode;
+
+                // ignore bad values (as determined by the TreatUncertainAsBad parameter).
+                if (!IsGood(values[ii]))
+                {
+                    continue;
+                }
+
+                double currentValue;
+                // convert to double.
+                try
+                {
+                    currentValue = CastToDouble(values[ii]);
+                }
+                catch (Exception)
+                {
+                    continue;
+                }
+
+                // skip endpoint if stepped.
+                if (currentTime == slice.EndTime && Stepped)
+                {
+                    break;
+                }
+
+                // check for new minimum.
+                if (minimumGoodValue > currentValue)
+                {
+                    minimumGoodValue = currentValue;
+                    minimumGoodTimestamp = currentTime;
+                    minimumGoodStatusCode = currentStatus;
+                    minimumOriginalType = values[ii].WrappedValue.TypeInfo;
+                    duplicatesMinimumsExist = false;
+                    goodValueExists = true;
+                }
+                // check for duplicate minimums.
+                else if (minimumGoodValue == currentValue)
+                {
+                    duplicatesMinimumsExist = true;
+                }
+
+                // check for new maximum.
+                if (maximumGoodValue < currentValue)
+                {
+                    maximumGoodValue = currentValue;
+                    maximumGoodTimestamp = currentTime;
+                    maximumGoodStatusCode = currentStatus;
+                    maximumOriginalType = values[ii].WrappedValue.TypeInfo;
+                    duplicatesMaximumsExist = false;
+                    goodValueExists = true;
+                }
+                // check for duplicate maximums.
+                else if (maximumGoodValue == currentValue)
+                {
+                    duplicatesMaximumsExist = true;
+                }
+            }
+
+            // check if at least one good value exists.
+            if (!goodValueExists)
+            {
+                DataValue noDataValue = GetNoDataValue(slice);
+                // check if interval is partial and set the flag accordingly
+                if (slice.Partial)
+                {
+                    noDataValue.StatusCode = noDataValue.StatusCode
+                        .SetAggregateBits(AggregateBits.Partial);
+                }
+                return noDataValue;
+            }
+
+            // determine the calculated value to return.
+            object processedValue = null;
+            TypeInfo processedType = default;
+            DateTime processedTimestamp = DateTime.MinValue;
+            StatusCode processedStatusCode = StatusCodes.Good;
+            bool duplicatesExist = false;
+
+            if (valueType == 1)
+            {
+                processedValue = minimumGoodValue;
+                processedTimestamp = minimumGoodTimestamp;
+                processedStatusCode = minimumGoodStatusCode;
+                processedType = minimumOriginalType;
+                duplicatesExist = duplicatesMinimumsExist;
+            }
+            else if (valueType == 2)
+            {
+                processedValue = maximumGoodValue;
+                processedTimestamp = maximumGoodTimestamp;
+                processedStatusCode = maximumGoodStatusCode;
+                processedType = maximumOriginalType;
+                duplicatesExist = duplicatesMaximumsExist;
+            }
+            else if (valueType == 3)
+            {
+                processedValue = Math.Abs(maximumGoodValue - minimumGoodValue);
+                processedType = TypeInfo.Scalars.Double;
+            }
+
+            // set the status code.
+            StatusCode statusCode = processedStatusCode;
+
+            // set calculated if not returning actual time and value is not at the start time.
+            if (!returnActualTime &&
+                processedTimestamp != GetTimestamp(slice) &&
+                (statusCode.AggregateBits & AggregateBits.Interpolated) == 0)
+            {
+                statusCode = statusCode.SetAggregateBits(
+                    statusCode.AggregateBits | AggregateBits.Calculated);
+            }
+
+            // set the multiple values flags.
+            if (duplicatesExist)
+            {
+                statusCode = statusCode.SetAggregateBits(
+                    statusCode.AggregateBits | AggregateBits.MultipleValues);
             }
 
             // convert back to original datatype.
@@ -566,6 +1026,75 @@ namespace Opc.Ua.Server
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// True if the candidate is smaller than the current extreme. Two integer raw values are
+        /// compared exactly, because a Double cannot hold every Int64 or UInt64 value; other values,
+        /// such as an interpolated bound, which is calculated with Doubles, are compared as Doubles.
+        /// </summary>
+        private static bool IsSmaller(DataValue candidate, double candidateValue, DataValue extreme, double extremeValue)
+        {
+            decimal? exactCandidate = ToExactInteger(candidate);
+            decimal? exactExtreme = ToExactInteger(extreme);
+
+            return exactCandidate.HasValue && exactExtreme.HasValue
+                ? exactCandidate.Value < exactExtreme.Value
+                : candidateValue < extremeValue;
+        }
+
+        /// <summary>
+        /// True if the candidate is larger than the current extreme (compared as in IsSmaller).
+        /// </summary>
+        private static bool IsLarger(DataValue candidate, double candidateValue, DataValue extreme, double extremeValue)
+        {
+            decimal? exactCandidate = ToExactInteger(candidate);
+            decimal? exactExtreme = ToExactInteger(extreme);
+
+            return exactCandidate.HasValue && exactExtreme.HasValue
+                ? exactCandidate.Value > exactExtreme.Value
+                : candidateValue > extremeValue;
+        }
+
+        /// <summary>
+        /// True if the candidate equals the current extreme (compared as in IsSmaller).
+        /// </summary>
+        private static bool IsSame(DataValue candidate, double candidateValue, DataValue extreme, double extremeValue)
+        {
+            decimal? exactCandidate = ToExactInteger(candidate);
+            decimal? exactExtreme = ToExactInteger(extreme);
+
+            return exactCandidate.HasValue && exactExtreme.HasValue
+                ? exactCandidate.Value == exactExtreme.Value
+                : candidateValue == extremeValue;
+        }
+
+        /// <summary>
+        /// The value as an exact number if it is an integer scalar, else null.
+        /// </summary>
+        private static decimal? ToExactInteger(DataValue value)
+        {
+            TypeInfo typeInfo = value?.WrappedValue.TypeInfo;
+
+            if (typeInfo == null || typeInfo.ValueRank >= 0)
+            {
+                return null;
+            }
+
+            switch (typeInfo.BuiltInType)
+            {
+                case BuiltInType.SByte:
+                case BuiltInType.Byte:
+                case BuiltInType.Int16:
+                case BuiltInType.UInt16:
+                case BuiltInType.Int32:
+                case BuiltInType.UInt32:
+                case BuiltInType.Int64:
+                case BuiltInType.UInt64:
+                    return Convert.ToDecimal(value.Value, CultureInfo.InvariantCulture);
+                default:
+                    return null;
+            }
         }
     }
 }

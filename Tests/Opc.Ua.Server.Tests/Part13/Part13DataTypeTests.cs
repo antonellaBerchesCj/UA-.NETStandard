@@ -383,6 +383,65 @@ namespace Opc.Ua.Server.Tests.Part13
             Assert.That((double)range2.Value, Is.EqualTo(1e20 - 5), "Range2 = Maximum2 - Minimum2");
         }
 
+        /// <summary>
+        /// Tables 58 to 61, 63 and 64: a raw minimum or maximum is returned as it is, in the raw data
+        /// type ("If a raw value is the Maximum"). A Double cannot hold every Int64 or UInt64 value,
+        /// so the raw value is neither converted through a Double (which refused the limit as
+        /// Bad_AggregateInvalidInputs) nor compared as one (2^53 and 2^53 + 1 are different values).
+        /// Raw: 5@0, the large value @4, 10@8, 20@12; interval [0 s, 10 s).
+        /// </summary>
+        [TestCase("Maximum", BuiltInType.UInt64, "18446744073709551615")]
+        [TestCase("MaximumActualTime", BuiltInType.UInt64, "18446744073709551615")]
+        [TestCase("Maximum2", BuiltInType.UInt64, "18446744073709551615")]
+        [TestCase("MaximumActualTime2", BuiltInType.UInt64, "18446744073709551615")]
+        [TestCase("Maximum", BuiltInType.Int64, "9223372036854775807")]
+        [TestCase("Maximum2", BuiltInType.Int64, "9223372036854775807")]
+        [TestCase("Maximum", BuiltInType.Int64, "9007199254740993")]
+        [TestCase("Maximum2", BuiltInType.Int64, "9007199254740993")]
+        public void MaximumReturnsTheRawValueAsItIs(string aggregateName, BuiltInType type, string maximumText)
+        {
+            List<DataValue> raw = new List<DataValue> {
+                Integer(0, type, "5"),
+                Integer(4, type, maximumText),
+                Integer(8, type, "10"),
+                Integer(12, type, "20")
+            };
+
+            DataValue result = RunSingle(aggregateName, raw, 0, 10, false, Config(false));
+
+            Assert.That(
+                result.StatusCode.CodeBits,
+                Is.EqualTo(StatusCodes.Good),
+                aggregateName + ": " + AggregateResultComparer.FormatStatus(result.StatusCode));
+            AssertType(result, type, aggregateName);
+            Assert.That(
+                Convert.ToDecimal(result.Value, CultureInfo.InvariantCulture),
+                Is.EqualTo(decimal.Parse(maximumText, CultureInfo.InvariantCulture)),
+                aggregateName + ": the raw value");
+        }
+
+        /// <summary>
+        /// Two Int64 raw values that one Double cannot tell apart are compared exactly: the maximum of
+        /// 2^53 and 2^53 + 1 is 2^53 + 1, and there are no duplicate maximums (MultipleValues). Raw
+        /// 2^53 @0, 2^53 + 1 @4, 2^53 @10; interval [0 s, 10 s), so the bounds of Maximum2 are raw
+        /// values too.
+        /// </summary>
+        [TestCase("Maximum")]
+        [TestCase("Maximum2")]
+        public void MaximumComparesIntegerValuesExactly(string aggregateName)
+        {
+            List<DataValue> raw = new List<DataValue> {
+                Integer(0, BuiltInType.Int64, "9007199254740992"),
+                Integer(4, BuiltInType.Int64, "9007199254740993"),
+                Integer(10, BuiltInType.Int64, "9007199254740992")
+            };
+
+            DataValue result = RunSingle(aggregateName, raw, 0, 10, false, Config(false));
+
+            Assert.That(result.Value, Is.EqualTo(9007199254740993L), aggregateName);
+            Assert.That(result.StatusCode.AggregateBits & AggregateBits.MultipleValues, Is.EqualTo((AggregateBits)0), aggregateName);
+        }
+
         private static List<DataValue> MixedSeries(double value)
         {
             return new List<DataValue> {

@@ -36,7 +36,12 @@ Uncertain_DataSubNormal.
   results rounded to whole milliseconds (Mantis 11499), and AnnotationCount, which counts the queued
   Annotations (§5.4.3.20, Table 68) and is Bad_AggregateNotSupported when the host does not supply
   them (OPC 10000-11 §6.5.4.2). The raw values decide where the data starts and ends, so an
-  Annotation before the first raw value is in a Bad_NoData interval and is not counted.
+  Annotation before the first raw value is in a Bad_NoData interval and is not counted. It also
+  covers: a Bad non-numeric sample does not make a series stepped (§3.1.7), sloped extrapolation
+  from values with the same timestamp extends the later value (§3.1.8), TimeAverage2/Total2 of a
+  Good sample without a value are Bad_NoData, the end point of a DurationInState region is the next
+  value also at sub-millisecond spacing (§5.4.3.2.2), and a live interval closed by Publish has the
+  status of one closed by the next sample on all-Good data.
 - `Part13DataTypeTests.cs`: result data types (Table 50): Delta/DeltaBounds keep the raw data type,
   a delta that does not fit it is Bad_AggregateInvalidInputs (Table 45), integer deltas are exact
   (Int64/UInt64 are not rounded through a Double), a Float/Double delta of finite values that
@@ -44,7 +49,8 @@ Uncertain_DataSubNormal.
   as in 1.5.378 (Table 50 gives the raw data type; kept to avoid a breaking change), integer
   interpolation keeps the 1.5.378 TypeInfo.Cast conversion (Mantis 11494, 11499, 11518), and
   Minimum2/Maximum2/Range2 convert only interpolated bounds, not raw values (Int64/UInt64 near the
-  limit, mixed numeric types; Tables 63, 64).
+  limit, mixed numeric types; Tables 63, 64), and a raw minimum or maximum is returned as it is,
+  with integer raw values compared exactly (Tables 58-61, 63, 64).
 - `Part13ValidDataTypeTests.cs`: the valid source data types of Table 50 (§5.4.2.3). Numeric
   aggregates on Boolean, String (also a String holding a number), DateTime or array values give
   Bad_AggregateInvalidInputs (Table 45); DurationInStateZero/NonZero and NumberOfTransitions also
@@ -59,8 +65,11 @@ Uncertain_DataSubNormal.
   whose AggregateFilter is now refused is not restored.
 - `Part13SteppedDataTypeTests.cs`: stepped versus sloped interpolation per data type (Int32, Float,
   Double, Boolean, String), a DeltaBounds example calculated by hand from §3.1.9, and
-  `AggregateManager.GetConfiguration`, `FindHistoricalConfiguration` and `IsStepped`, which take Stepped
-  and the AggregateConfiguration from the node's HA Configuration.
+  `AggregateManager.CreateCalculator` with the Stepped of the node's HA Configuration.
+- `Part13DerivedCalculatorTests.cs`: custom calculators (classes derived from `AggregateCalculator`
+  or from a standard calculator) keep the 1.5.378 meaning of the protected members they build on and
+  of the checks of `GetProcessedValue`, while the standard calculators use the OPC 10000-13 rules;
+  a data conversion error in any calculator gives Bad_AggregateInvalidInputs (Table 45).
 - `AggregateBehaviourMatrix.cs`, `Master378AggregateResults.txt.gz` and
   `Part13Master378BehaviourTests.cs`: a regression check that compares the results of a fixed matrix
   with the 1.5.378 release branch (see below). It is not the list of behaviour changes; that list is

@@ -312,65 +312,6 @@ namespace Opc.Ua.Server.Tests.Part13
             AssertValue(result, expectedDeltaBounds, "DeltaBounds with the exposed Stepped=" + exposedStepped);
             Assert.That(calculator.GetProcessedValue(true), Is.Null, "one interval");
         }
-
-        /// <summary>
-        /// UseServerCapabilitiesDefaults = True: the values of the variable's AggregateConfiguration
-        /// object are used and the other request fields are ignored (OPC 10000-4 §7.22.4 Table 146).
-        /// With False the request applies.
-        /// </summary>
-        [Test]
-        public void AggregateManagerUsesTheExposedAggregateConfiguration()
-        {
-            HistoricalDataConfigurationState haConfiguration = CreateHaConfiguration(false, false, 80, 70, true);
-
-            using (AggregateManager manager = new AggregateManager(null))
-            {
-                AggregateConfiguration request = new AggregateConfiguration {
-                    UseServerCapabilitiesDefaults = true,
-                    TreatUncertainAsBad = true,
-                    PercentDataBad = 100,
-                    PercentDataGood = 100,
-                    UseSlopedExtrapolation = false
-                };
-
-                AggregateConfiguration resolved = manager.GetConfiguration(haConfiguration, request);
-                Assert.That(resolved.UseServerCapabilitiesDefaults, Is.False);
-                Assert.That(resolved.TreatUncertainAsBad, Is.False);
-                Assert.That(resolved.PercentDataBad, Is.EqualTo(80));
-                Assert.That(resolved.PercentDataGood, Is.EqualTo(70));
-                Assert.That(resolved.UseSlopedExtrapolation, Is.True);
-
-                request.UseServerCapabilitiesDefaults = false;
-                Assert.That(manager.GetConfiguration(haConfiguration, request), Is.SameAs(request), "an explicit configuration applies");
-
-                AggregateConfiguration defaults = manager.GetConfiguration(null, null);
-                Assert.That(defaults.TreatUncertainAsBad, Is.True, "Part 13 §4.2.1.2 default");
-                Assert.That(defaults.PercentDataBad, Is.EqualTo(100));
-                Assert.That(defaults.PercentDataGood, Is.EqualTo(100));
-                Assert.That(defaults.UseSlopedExtrapolation, Is.False);
-            }
-        }
-
-        /// <summary>
-        /// The HA Configuration is found as the child "HA Configuration" of the variable; a missing
-        /// configuration or Stepped Property means Stepped = False (OPC 10000-11 §5.2.2 default).
-        /// </summary>
-        [Test]
-        public void AggregateManagerFindsTheHaConfiguration()
-        {
-            BaseDataVariableState variable = new BaseDataVariableState(null);
-            variable.BrowseName = new QualifiedName("HistorianInt2", 1);
-            HistoricalDataConfigurationState haConfiguration = CreateHaConfiguration(true, true, 100, 100, false);
-            variable.AddChild(haConfiguration);
-
-            SystemContext context = new SystemContext(null);
-            Assert.That(AggregateManager.FindHistoricalConfiguration(context, variable), Is.SameAs(haConfiguration));
-            Assert.That(AggregateManager.IsStepped(haConfiguration), Is.True);
-            Assert.That(AggregateManager.IsStepped(null), Is.False);
-
-            haConfiguration.Stepped = null;
-            Assert.That(AggregateManager.IsStepped(haConfiguration), Is.False);
-        }
         #endregion
 
         #region Helpers

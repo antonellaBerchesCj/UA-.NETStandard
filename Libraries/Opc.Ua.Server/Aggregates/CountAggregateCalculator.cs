@@ -91,7 +91,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculates the Count aggregate for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeCount(TimeSlice slice)
+        {
+            return UsesPart13Rules
+                ? ComputeCountPart13(slice)
+                : ComputeCountMaster378(slice);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeCount, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeCountPart13(TimeSlice slice)
         {
             // get the values in the slice.
             List<DataValue> values = GetValues(slice);
@@ -148,6 +163,49 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The 1.5.378 implementation of ComputeCount, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeCountMaster378(TimeSlice slice)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValues(slice);
+
+            // check for empty slice.
+            if (values == null)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            // count the values.
+            int count = 0;
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                if (StatusCode.IsGood(values[ii].StatusCode))
+                {
+                    count++;
+                }
+            }
+
+            // set the timestamp and status.
+            var value = new DataValue
+            {
+                WrappedValue = new Variant(count, TypeInfo.Scalars.Int32),
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+            value.StatusCode = GetValueBasedStatusCode(slice, values, value.StatusCode);
+
+            if (!StatusCode.IsBad(value.StatusCode))
+            {
+                // set aggregate bits fon non Bad values
+                value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+            }
+            // return result.
+            return value;
+        }
+
+        /// <summary>
         /// Calculates the AnnotationCount aggregate for the timeslice: the number of Annotations in
         /// the interval (Part 13 §5.4.3.20), which the history layer passes to
         /// <see cref="AggregateCalculator.QueueAnnotations"/>. Raw values are not counted; they only
@@ -155,7 +213,22 @@ namespace Opc.Ua.Server
         /// Bad_NoData (Table 68). If no Annotations were supplied, the calculator returns
         /// Bad_AggregateNotSupported before this is called.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeAnnotationCount(TimeSlice slice)
+        {
+            return UsesPart13Rules
+                ? ComputeAnnotationCountPart13(slice)
+                : ComputeAnnotationCountMaster378(slice);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeAnnotationCount, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeAnnotationCountPart13(TimeSlice slice)
         {
             // check for an interval before the start or after the end of data.
             if (IsBeyondData(slice))
@@ -180,28 +253,67 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The 1.5.378 implementation of ComputeAnnotationCount, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeAnnotationCountMaster378(TimeSlice slice)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValues(slice);
+
+            // check for empty slice.
+            if (values == null)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            // count the values.
+            int count = 0;
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                count++;
+            }
+
+            // set the timestamp and status.
+            var value = new DataValue
+            {
+                WrappedValue = new Variant(count, TypeInfo.Scalars.Int32),
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+
+            // return result.
+            return value;
+        }
+
+        /// <summary>
         /// Calculates the DurationInStateZero and DurationInStateNonZero aggregates for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeDurationInState(TimeSlice slice, bool isNonZero)
+        {
+            return UsesPart13Rules
+                ? ComputeDurationInStatePart13(slice, isNonZero)
+                : ComputeDurationInStateMaster378(slice, isNonZero);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeDurationInState, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeDurationInStatePart13(TimeSlice slice, bool isNonZero)
         {
             // get the values in the slice.
             List<DataValue> values = GetValuesWithSimpleBounds(slice);
 
             // check for empty slice.
-            if (values == null || values.Count == 0)
+            if (values == null)
             {
-                // an empty slice is Bad_NoData, unless it overlaps the start of data: then the whole
-                // slice counts as Bad_NoData for the status calculation.
-                if (!ContainsDataStart(slice))
-                {
-                    return GetNoDataValue(slice);
-                }
-
-                values = new List<DataValue>
-                {
-                    CreateNoDataValue(slice.StartTime),
-                    CreateNoDataValue(slice.EndTime)
-                };
+                return GetNoDataValue(slice);
             }
 
             // get the regions.
@@ -228,28 +340,25 @@ namespace Opc.Ua.Server
             // above. GetTimeBasedStatusCode then applies TreatUncertainAsBad (§5.4.3.2.1).
             if (!Stepped)
             {
-                // index the values by timestamp once instead of searching the whole list for every region.
-                var byTimestamp = new List<(long Ticks, int Index)>(values.Count);
-
-                for (int ii = 0; ii < values.Count; ii++)
+                // the regions are built from these values without leaving Bad data out, one region
+                // from each value to the next, so the end point of regions[ii] is values[ii + 1]. The
+                // region at the end of data lasts 1 ms (§5.4.2.4): the value after it is the
+                // Bad_NoData bound beyond the last raw value, which is not an end point.
+                for (int ii = 0; ii < regions.Count && ii + 1 < values.Count; ii++)
                 {
-                    byTimestamp.Add((values[ii].SourceTimestamp.Ticks, ii));
-                }
+                    SubRegion region = regions[ii];
+                    DataValue endPoint = values[ii + 1];
 
-                byTimestamp.Sort();
-
-                foreach (SubRegion region in regions)
-                {
                     if (!StatusCode.IsGood(region.StatusCode))
                     {
                         continue;
                     }
 
-                    DateTime regionEnd = region.StartTime.AddMilliseconds(region.Duration);
+                    bool endOfData = ii + 1 == values.Count - 1 &&
+                        endPoint.StatusCode == StatusCodes.BadNoData &&
+                        IsGood(region.DataPoint);
 
-                    DataValue endPoint = FindValueAt(values, byTimestamp, regionEnd);
-
-                    if (endPoint != null && StatusCode.IsNotGood(endPoint.StatusCode))
+                    if (!endOfData && StatusCode.IsNotGood(endPoint.StatusCode))
                     {
                         region.StatusCode = StatusCodes.UncertainDataSubNormal;
                     }
@@ -275,65 +384,77 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
-        /// Returns the first value (in list order) whose source timestamp is less than 0.5 ms from the timestamp,
-        /// or NULL. byTimestamp holds the (ticks, index) of the values, sorted by ticks and then by index.
+        /// The 1.5.378 implementation of ComputeDurationInState, for classes derived from the standard calculators.
         /// </summary>
-        private static DataValue FindValueAt(
-            List<DataValue> values,
-            List<(long Ticks, int Index)> byTimestamp,
-            DateTime timestamp)
+        private DataValue ComputeDurationInStateMaster378(TimeSlice slice, bool isNonZero)
         {
-            const long kToleranceTicks = TimeSpan.TicksPerMillisecond / 2;
-            long ticks = timestamp.Ticks;
+            // get the values in the slice.
+            List<DataValue> values = GetValuesWithSimpleBounds(slice);
 
-            // first entry that is later than (timestamp - 0.5 ms).
-            int lo = 0;
-            int hi = byTimestamp.Count;
-
-            while (lo < hi)
+            // check for empty slice.
+            if (values == null)
             {
-                int mid = lo + ((hi - lo) / 2);
+                return GetNoDataValue(slice);
+            }
 
-                if (byTimestamp[mid].Ticks - ticks > -kToleranceTicks)
+            // get the regions.
+            List<SubRegion> regions = GetRegionsInValueSet(values, false, true);
+
+            double duration = 0;
+
+            for (int ii = 0; ii < regions.Count; ii++)
+            {
+                if (StatusCode.IsNotGood(regions[ii].StatusCode))
                 {
-                    hi = mid;
+                    continue;
                 }
-                else
+
+                if (isNonZero)
                 {
-                    lo = mid + 1;
+                    if (regions[ii].StartValue != 0)
+                    {
+                        duration += regions[ii].Duration;
+                    }
+                }
+                else if (regions[ii].StartValue == 0)
+                {
+                    duration += regions[ii].Duration;
                 }
             }
 
-            int found = -1;
-
-            for (int ii = lo; ii < byTimestamp.Count && byTimestamp[ii].Ticks - ticks < kToleranceTicks; ii++)
+            // set the timestamp and status.
+            var value = new DataValue
             {
-                if (found < 0 || byTimestamp[ii].Index < found)
-                {
-                    found = byTimestamp[ii].Index;
-                }
-            }
-
-            return found >= 0 ? values[found] : null;
-        }
-
-        /// <summary>
-        /// Creates a BadNoData value at the specified timestamp with an exact BadNoData status.
-        /// </summary>
-        private static DataValue CreateNoDataValue(DateTime timestamp)
-        {
-            return new DataValue
-            {
-                StatusCode = StatusCodes.BadNoData,   // must be exactly BadNoData to match the check in GetRegionsInValueSet
-                SourceTimestamp = timestamp,
-                ServerTimestamp = timestamp
+                WrappedValue = new Variant(duration, TypeInfo.Scalars.Double),
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
             };
+            value.StatusCode = GetTimeBasedStatusCode(regions, value.StatusCode);
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+
+            // return result.
+            return value;
         }
 
         /// <summary>
         /// Calculates the Count aggregate for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeNumberOfTransitions(TimeSlice slice)
+        {
+            return UsesPart13Rules
+                ? ComputeNumberOfTransitionsPart13(slice)
+                : ComputeNumberOfTransitionsMaster378(slice);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeNumberOfTransitions, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeNumberOfTransitionsPart13(TimeSlice slice)
         {
             // get the values in the slice.
             List<DataValue> values = GetValues(slice);
@@ -361,6 +482,60 @@ namespace Opc.Ua.Server
             for (int ii = 0; ii < values.Count; ii++)
             {
                 if (!IsGood(values[ii]))
+                {
+                    continue;
+                }
+
+                object nextValue = values[ii].Value;
+
+                if (!hasLastValue || !Utils.IsEqual(lastValue, nextValue))
+                {
+                    count++;
+                }
+
+                hasLastValue = true;
+                lastValue = nextValue;
+            }
+
+            // set the timestamp and status.
+            var value = new DataValue
+            {
+                WrappedValue = new Variant(count, TypeInfo.Scalars.Int32),
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+            value.StatusCode = GetValueBasedStatusCode(slice, values, value.StatusCode);
+
+            // return result.
+            return value;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of ComputeNumberOfTransitions, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeNumberOfTransitionsMaster378(TimeSlice slice)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValues(slice);
+
+            // check for empty slice.
+            if (values == null)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            // The first non-bad value is a transition when no previous non-bad value exists.
+            LinkedListNode<DataValue> previousValue = slice.NonBadEarlyBound;
+            bool hasLastValue = previousValue != null;
+            object lastValue = previousValue?.Value.Value;
+
+            // count the transitions.
+            int count = 0;
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                if (StatusCode.IsBad(values[ii].StatusCode))
                 {
                     continue;
                 }

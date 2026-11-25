@@ -1134,6 +1134,179 @@ namespace Opc.Ua.Server.Tests.Part13
         }
         #endregion
 
+        #region Stepped latch, duplicate timestamps, values without a value, region end points, live intervals
+        /// <summary>
+        /// A Bad value is not used in any calculation (§3.1.7), so a Bad sample that carries a String
+        /// does not make a Double series stepped: StartBound at 5 s stays sloped, 10 @0 s to 20 @10 s
+        /// gives 15 (stepped would give 10).
+        /// </summary>
+        [Test]
+        public void ABadNonNumericSampleDoesNotMakeTheSeriesStepped()
+        {
+            List<DataValue> raw = new List<DataValue> {
+                Raw(0, 10, StatusCodes.Good),
+                Raw(10, 20, StatusCodes.Good),
+                new DataValue(new Variant("text"), StatusCodes.Bad, At(30), At(30))
+            };
+
+            DataValue result = RunSingle(ObjectIds.AggregateFunction_StartBound, raw, 5, 15, Config(false));
+
+            AssertValue(result, 15, "sloped StartBound");
+        }
+
+        /// <summary>
+        /// §3.1.8 SlopedExtrapolation draws a line through the last two values before the timestamp;
+        /// two values with the same timestamp do not define one, so, as with only one value before the
+        /// timestamp, the later value is extended (SteppedExtrapolation), Uncertain_DataSubNormal.
+        /// Raw 1 @0 s, 2 @5 s, 3 @5 s; one interval [0 s, 20 s): the extrapolated end bound is 3, so
+        /// TimeAverage is (7.5 + 0 + 45) / 20 = 2.625 and Total 52.5, instead of infinity.
+        /// </summary>
+        [TestCase("TimeAverage", 2.625)]
+        [TestCase("Total", 52.5)]
+        public void SlopedExtrapolationFromValuesWithTheSameTimestampExtendsTheLaterValue(string aggregateName, double expected)
+        {
+            List<DataValue> raw = new List<DataValue> {
+                Raw(0, 1, StatusCodes.Good),
+                Raw(5, 2, StatusCodes.Good),
+                Raw(5, 3, StatusCodes.Good)
+            };
+            AggregateConfiguration configuration = Config(false);
+            configuration.UseSlopedExtrapolation = true;
+
+            DataValue result = RunSingle(Aggregators.GetIdForStandardAggregate(new QualifiedName(aggregateName)), raw, 0, 20, configuration);
+
+            AssertCode(result, StatusCodes.UncertainDataSubNormal, aggregateName);
+            AssertValue(result, expected, aggregateName);
+        }
+
+        /// <summary>
+        /// The same for Interpolative on Int32 data: the value at 10 s is the extended 3,
+        /// Uncertain_DataSubNormal, instead of no value with a non-Bad status.
+        /// </summary>
+        [Test]
+        public void InterpolativeExtrapolatesTheLaterOfValuesWithTheSameTimestamp()
+        {
+            List<DataValue> raw = new List<DataValue> {
+                RawInt32(0, 1, StatusCodes.Good),
+                RawInt32(5, 2, StatusCodes.Good),
+                RawInt32(5, 3, StatusCodes.Good)
+            };
+            AggregateConfiguration configuration = Config(false);
+            configuration.UseSlopedExtrapolation = true;
+
+            List<DataValue> results = AggregateCalculatorRunner.Run(
+                ObjectIds.AggregateFunction_Interpolative, raw, At(0), At(20), 10000, false, configuration);
+
+            Assert.That(results.Count, Is.EqualTo(2));
+            AssertCode(results[1], StatusCodes.UncertainDataSubNormal, "extrapolated value at 10 s");
+            Assert.That(results[1].Value, Is.EqualTo(3), "the later value at 5 s, extended");
+        }
+
+        /// <summary>
+        /// A Good sample without a value cannot be used, so an interval that holds only such data has
+        /// no data to calculate with: TimeAverage2 and Total2 are Bad_NoData, as TimeAverage, Total and
+        /// Average are for the same interval. Raw 1 @0 s, Good without a value @10 s, 3 @20 s;
+        /// interval [10 s, 20 s).
+        /// </summary>
+        [TestCase("TimeAverage2")]
+        [TestCase("Total2")]
+        public void TimeAverage2OfAGoodSampleWithoutAValueIsBadNoData(string aggregateName)
+        {
+            List<DataValue> raw = new List<DataValue> {
+                Raw(0, 1, StatusCodes.Good),
+                Raw(10, null, StatusCodes.Good),
+                Raw(20, 3, StatusCodes.Good)
+            };
+
+            DataValue result = RunSingle(Aggregators.GetIdForStandardAggregate(new QualifiedName(aggregateName)), raw, 10, 20, Config(false));
+
+            AssertCode(result, StatusCodes.BadNoData, aggregateName);
+        }
+
+        /// <summary>
+        /// §5.4.3.2.2: with SlopedInterpolation a region that ends in a Bad value is Uncertain. The end
+        /// point of a region is the next value, also at sub-millisecond spacing. Raw Good 1 @0 ms,
+        /// Bad @0.3 ms, Good 1 @0.6 ms, Good 1 @20 ms; interval [0 ms, 10 ms); TreatUncertainAsBad =
+        /// True, PercentDataGood 95, PercentDataBad 5: the regions [0, 0.3 ms) (Uncertain) and
+        /// [0.3, 0.6 ms) (Bad) count as Bad, 6 % of the interval, so the status is
+        /// Uncertain_DataSubNormal. A lookup by time could take the value at 0 ms as the end point of
+        /// the first region and keep it Good (97 %, Good).
+        /// </summary>
+        [Test]
+        public void DurationInStateTakesTheNextValueAsTheEndPointOfARegion()
+        {
+            List<DataValue> raw = new List<DataValue> {
+                new DataValue(new Variant(1.0), StatusCodes.Good, s_t0, s_t0),
+                new DataValue(Variant.Null, StatusCodes.Bad, s_t0.AddTicks(3000), s_t0.AddTicks(3000)),
+                new DataValue(new Variant(1.0), StatusCodes.Good, s_t0.AddTicks(6000), s_t0.AddTicks(6000)),
+                new DataValue(new Variant(1.0), StatusCodes.Good, s_t0.AddTicks(200000), s_t0.AddTicks(200000))
+            };
+
+            DataValue result = RunSingle(ObjectIds.AggregateFunction_DurationInStateNonZero, raw, 0, 0.010, Config(true, 5, 95));
+
+            AssertCode(result, StatusCodes.UncertainDataSubNormal, "a region that ends in a Bad value is Uncertain");
+        }
+
+        /// <summary>
+        /// A live interval (a MonitoredItem calculator, EndTime = DateTime.MaxValue) closed by Publish
+        /// before the next sample arrives has the status of one closed by the next sample: on all-Good
+        /// data it is Good. Its value and Partial bit follow the data available when it is closed (no
+        /// data exists after the last raw value, §5.4.2.4). Good 1 @0 s, 1 @4 s, 0 @7 s; the next
+        /// sample @12 s; interval [0 s, 10 s).
+        /// </summary>
+        [TestCase("DurationInStateZero", 100, 100)]
+        [TestCase("DurationInStateZero", 90, 10)]
+        [TestCase("DurationInStateNonZero", 100, 100)]
+        [TestCase("DurationInStateNonZero", 90, 10)]
+        public void ALiveIntervalClosedByPublishHasTheStatusOfOneClosedByTheNextSample(string aggregateName, int percentDataGood, int percentDataBad)
+        {
+            uint closedByPublish = RunLive(aggregateName, (byte)percentDataGood, (byte)percentDataBad, true).StatusCode.CodeBits;
+            uint closedBySample = RunLive(aggregateName, (byte)percentDataGood, (byte)percentDataBad, false).StatusCode.CodeBits;
+
+            Assert.That(closedByPublish, Is.EqualTo(StatusCodes.Good), "closed by Publish");
+            Assert.That(closedBySample, Is.EqualTo(StatusCodes.Good), "closed by the next sample");
+        }
+
+        private static DataValue RunLive(string aggregateName, byte percentDataGood, byte percentDataBad, bool closeByPublish)
+        {
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                Aggregators.GetIdForStandardAggregate(new QualifiedName(aggregateName)),
+                At(0),
+                DateTime.MaxValue,
+                10000,
+                false,
+                Config(false, percentDataBad, percentDataGood),
+                null);
+            List<DataValue> results = new List<DataValue>();
+
+            // the MonitoredItem queues each sample and takes the intervals it completes; Publish closes
+            // the current interval once its end time has passed.
+            void Queue(DataValue value)
+            {
+                calculator.QueueRawValue(value);
+
+                for (DataValue processed = calculator.GetProcessedValue(false);
+                    processed != null;
+                    processed = calculator.GetProcessedValue(false))
+                {
+                    results.Add(processed);
+                }
+            }
+
+            Queue(Raw(0, 1, StatusCodes.Good));
+            Queue(Raw(4, 1, StatusCodes.Good));
+            Queue(Raw(7, 0, StatusCodes.Good));
+
+            if (closeByPublish)
+            {
+                results.Add(calculator.GetProcessedValue(true));
+            }
+
+            Queue(Raw(12, 1, StatusCodes.Good));
+            return results[0];
+        }
+        #endregion
+
         #region Helpers
         private static DateTime At(double seconds)
         {

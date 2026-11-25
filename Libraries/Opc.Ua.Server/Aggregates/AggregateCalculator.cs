@@ -74,6 +74,7 @@ namespace Opc.Ua.Server
             ITelemetryContext telemetry)
         {
             m_logger = telemetry.CreateLogger<AggregateCalculator>();
+            m_part13Rules = IsStandardCalculatorType(GetType());
             AggregateId = aggregateId;
             StartTime = startTime;
             EndTime = endTime;
@@ -105,16 +106,6 @@ namespace Opc.Ua.Server
         /// The aggregate function applied by the calculator.
         /// </summary>
         public NodeId AggregateId { get; }
-
-        /// <summary>
-        /// The interval contains the start of data (3.1.9: the partial interval at the start of historical)
-        /// </summary>
-        protected bool ContainsDataStart(TimeSlice slice)
-        {
-            return EarliestRawTimestamp != DateTime.MaxValue &&
-                   EarliestRawTimestamp > slice.StartTime &&
-                   EarliestRawTimestamp < slice.EndTime;
-        }
 
         /// <summary>
         /// True if the interval lies before the start or after the end of data (Part 13 Table 68).
@@ -192,6 +183,16 @@ namespace Opc.Ua.Server
                 return true;
             }
 
+            // the 1.5.378 start and end of data, for the Partial bit of classes derived from the
+            // standard calculators: the first and the last queued value, also one then rejected as
+            // out of order.
+            if (m_legacyStartOfData == DateTime.MinValue)
+            {
+                m_legacyStartOfData = value.SourceTimestamp;
+            }
+
+            m_legacyEndOfData = value.SourceTimestamp;
+
             // ensure values are being queued in the right order.
             if (TimeFlowsBackward)
             {
@@ -205,8 +206,10 @@ namespace Opc.Ua.Server
                 return false;
             }
 
-            // non-numeric values cannot be interpolated with a sloped line.
+            // non-numeric values cannot be interpolated with a sloped line. A Bad value is not used
+            // in any calculation (Part 13 §3.1.7), so it does not make the series stepped.
             if (!m_nonNumericData &&
+                StatusCode.IsNotBad(value.StatusCode) &&
                 value.WrappedValue.Value != null &&
                 value.WrappedValue.TypeInfo != null &&
                 !TypeInfo.IsNumericType(value.WrappedValue.TypeInfo.BuiltInType))
@@ -225,11 +228,6 @@ namespace Opc.Ua.Server
             if (value.SourceTimestamp > m_endOfData)
             {
                 m_endOfData = value.SourceTimestamp;
-            }
-
-            if (value.SourceTimestamp < EarliestRawTimestamp)
-            {
-                EarliestRawTimestamp = value.SourceTimestamp;
             }
 
             // a value whose data type the aggregate does not support (Part 13 Table 50). Until one
@@ -348,21 +346,25 @@ namespace Opc.Ua.Server
 
             // AnnotationCount needs the Annotations of the variable, which only the history layer
             // has (QueueAnnotations); without them the aggregate is not valid for the Node
-            // (OPC 10000-11 §6.5.4.2), and the result has no value and no aggregate bits.
-            bool supported = m_annotationsSupplied || AggregateId != ObjectIds.AggregateFunction_AnnotationCount;
+            // (OPC 10000-11 §6.5.4.2), and the result has no value and no aggregate bits. The
+            // OPC 10000-13 checks below apply to the standard calculators; a class derived from them
+            // is calculated as in 1.5.378 (UsesPart13Rules).
+            bool supported = !m_part13Rules ||
+                m_annotationsSupplied ||
+                AggregateId != ObjectIds.AggregateFunction_AnnotationCount;
 
             if (!supported)
             {
                 DateTime timestamp = GetTimestamp(CurrentSlice);
                 value = new DataValue(Variant.Null, StatusCodes.BadAggregateNotSupported, timestamp, timestamp);
             }
-            else if (!IsValidConfiguration(Configuration))
+            else if (m_part13Rules && !IsValidConfiguration(Configuration))
             {
                 // Part 13 §4.2.1.2: PercentDataGood/PercentDataBad above 100 or with
                 // PercentDataGood < 100 - PercentDataBad give Bad_AggregateInvalidInputs.
                 value = GetInvalidInputsValue(CurrentSlice);
             }
-            else if (!UsesValidDataTypes(CurrentSlice))
+            else if (m_part13Rules && !UsesValidDataTypes(CurrentSlice))
             {
                 // Part 13 Table 50: the aggregate does not support the data type of a value the
                 // interval uses; Table 45: invalid data inputs give Bad_AggregateInvalidInputs.
@@ -373,24 +375,24 @@ namespace Opc.Ua.Server
                 try
                 {
                     // no raw data at all (only placeholders were queued).
-                    value = m_values.First == null
+                    value = m_part13Rules && m_values.First == null
                         ? GetNoDataValue(CurrentSlice)
                         : ComputeValue(CurrentSlice);
                 }
-                // Part 13 Table 45: errors attempting to perform data conversions.
-                catch (OverflowException)
-                {
-                    value = GetInvalidInputsValue(CurrentSlice);
-                }
-                catch (InvalidCastException)
-                {
-                    value = GetInvalidInputsValue(CurrentSlice);
-                }
-                // a value that cannot be stored in the result type (Variant and TypeInfo report
-                // this as a ServiceResultException). Nothing may escape: a monitored item with an
+                // Part 13 Table 45: errors attempting to perform data conversions, also a value that
+                // cannot be stored in the result type (Variant and TypeInfo report this as a
+                // ServiceResultException). Nothing may escape: a monitored item with an
                 // AggregateFilter calls this on every Write and Publish.
-                catch (ServiceResultException)
+                catch (Exception e) when (
+                    e is OverflowException ||
+                    e is InvalidCastException ||
+                    e is ServiceResultException)
                 {
+                    m_logger.LogDebug(
+                        e,
+                        "Aggregate {AggregateId}: the interval at {StartTime:HH:mm:ss.fff} cannot be calculated and is Bad_AggregateInvalidInputs.",
+                        AggregateId,
+                        CurrentSlice.StartTime);
                     value = GetInvalidInputsValue(CurrentSlice);
                 }
             }
@@ -399,7 +401,21 @@ namespace Opc.Ua.Server
             // contains the start of data, and the interval that contains the end of data unless
             // the value was extrapolated. Both checks use the chronological interval, so they
             // apply in either time direction.
-            if (SetPartialBit && supported && m_startOfData != DateTime.MinValue)
+            if (!m_part13Rules)
+            {
+                // 1.5.378: the interval that contains the first queued value and, forward and
+                // without extrapolation, the interval that contains the last queued value.
+                if (SetPartialBit &&
+                    ((m_legacyStartOfData > earlyTime && m_legacyStartOfData < lateTime) ||
+                        (!UsingExtrapolation &&
+                            !TimeFlowsBackward &&
+                            m_legacyEndOfData >= earlyTime &&
+                            m_legacyEndOfData < lateTime)))
+                {
+                    value.StatusCode = value.StatusCode.SetAggregateBits(value.StatusCode.AggregateBits | AggregateBits.Partial);
+                }
+            }
+            else if (SetPartialBit && supported && m_startOfData != DateTime.MinValue)
             {
                 bool containsStartOfData = m_startOfData > earlyTime && m_startOfData < lateTime;
                 bool containsEndOfData = !UsingExtrapolation && m_endOfData >= earlyTime && m_endOfData < lateTime;
@@ -523,7 +539,46 @@ namespace Opc.Ua.Server
         /// always use the value of the prior raw value. A numeric-only aggregate keeps the configured
         /// interpolation, because it rejects the intervals that use non-numeric values.
         /// </summary>
-        protected bool Stepped => m_stepped || (m_nonNumericData && !m_numericOnly);
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, the configured
+        /// Stepped value, so custom calculators keep their results.
+        /// </remarks>
+        protected bool Stepped => m_part13Rules
+            ? (m_stepped && !AlwaysSloped) || (m_nonNumericData && !m_numericOnly)
+            : m_stepped;
+
+        /// <summary>
+        /// True if the aggregate always uses a sloped line between points, also for a Stepped
+        /// variable: TimeAverage and Total (Part 13 §5.4.3.6, §5.4.3.8). Used by the OPC 10000-13
+        /// rules of <see cref="Stepped"/> only.
+        /// </summary>
+        private protected bool AlwaysSloped { get; set; }
+
+        /// <summary>
+        /// True for the standard calculators of this library: the calculator is an instance of
+        /// AggregateCalculator or of one of the standard calculator classes itself. They use the
+        /// OPC 10000-13 rules. A class derived from them (a custom calculator) keeps the 1.5.378
+        /// meaning of the protected members it builds on, and of the checks of
+        /// <see cref="GetProcessedValue"/> that OPC 10000-13 added, so custom calculators do not
+        /// change their results silently.
+        /// </summary>
+        private protected bool UsesPart13Rules => m_part13Rules;
+
+        /// <summary>
+        /// True if the type is AggregateCalculator or one of the standard calculator classes, not a
+        /// class derived from them.
+        /// </summary>
+        private static bool IsStandardCalculatorType(Type type)
+        {
+            return type == typeof(AggregateCalculator) ||
+                type == typeof(AverageAggregateCalculator) ||
+                type == typeof(CountAggregateCalculator) ||
+                type == typeof(MinMaxAggregateCalculator) ||
+                type == typeof(StartEndAggregateCalculator) ||
+                type == typeof(StatusAggregateCalculator) ||
+                type == typeof(StdDevAggregateCalculator);
+        }
 
         /// <summary>
         /// True if values calculated by sloped interpolation are converted back to the data type of
@@ -592,11 +647,6 @@ namespace Opc.Ua.Server
                 return null;
             }
         }
-
-        /// <summary>
-        /// Earliest raw point timestamp, excluding BadNoData. Identifies the start of available data.
-        /// </summary>
-        private DateTime EarliestRawTimestamp { get; set; } = DateTime.MaxValue;
 
         /// <summary>
         /// Compares timestamps for two DataValues according to the current UseServerTimestamp setting.
@@ -898,7 +948,22 @@ namespace Opc.Ua.Server
         /// </summary>
         /// <param name="slice">The slice to update.</param>
         /// <returns>True if the slice is complete.</returns>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected bool UpdateSlice(TimeSlice slice)
+        {
+            return m_part13Rules
+                ? UpdateSlicePart13(slice)
+                : UpdateSliceMaster378(slice);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of UpdateSlice, used by the standard calculators.
+        /// </summary>
+        private bool UpdateSlicePart13(TimeSlice slice)
         {
             // check if nothing to do.
             if (m_values.First == null)
@@ -929,11 +994,6 @@ namespace Opc.Ua.Server
                     // check if before the beginning of the slice.
                     if (CompareTimestamps(slice.StartTime, ii) >= 0)
                     {
-                        if (StatusCode.IsNotBad(ii.Value.StatusCode))
-                        {
-                            slice.NonBadEarlyBound = ii;
-                        }
-
                         if (IsBoundCandidate(ii.Value))
                         {
                             slice.SecondEarlyBound = slice.EarlyBound;
@@ -970,11 +1030,6 @@ namespace Opc.Ua.Server
                     // check if before the beginning of the slice.
                     if (CompareTimestamps(slice.StartTime, ii) > 0)
                     {
-                        if (StatusCode.IsNotBad(ii.Value.StatusCode))
-                        {
-                            slice.NonBadEarlyBound = ii;
-                        }
-
                         if (IsBoundCandidate(ii.Value))
                         {
                             slice.SecondEarlyBound = slice.EarlyBound;
@@ -989,6 +1044,145 @@ namespace Opc.Ua.Server
                     if (CompareTimestamps(slice.EndTime, ii) < 0)
                     {
                         if (IsBoundCandidate(ii.Value))
+                        {
+                            slice.LateBound = ii;
+                            slice.LastProcessedValue = ii;
+                            break;
+                        }
+
+                        continue;
+                    }
+
+                    // save first value in the slice.
+                    slice.Begin ??= ii;
+
+                    // save end of slice.
+                    slice.End = ii;
+                    slice.LastProcessedValue = ii;
+                }
+            }
+
+            // check if no more data needs to be collected.
+            LinkedListNode<DataValue> requiredBound;
+            if (TimeFlowsBackward)
+            {
+                // only need second early bound if using sloped extrapolation and there is no late bound.
+                if (Configuration.UseSlopedExtrapolation && slice.LateBound == null)
+                {
+                    requiredBound = slice.SecondEarlyBound;
+                }
+                else
+                {
+                    requiredBound = slice.EarlyBound;
+                }
+            }
+            else
+            {
+                requiredBound = slice.LateBound;
+            }
+
+            // all done if required bound exists.
+            if (requiredBound != null)
+            {
+                slice.Complete = true;
+            }
+
+            return slice.Complete;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of UpdateSlice, for classes derived from the standard calculators.
+        /// </summary>
+        private bool UpdateSliceMaster378(TimeSlice slice)
+        {
+            // check if nothing to do.
+            if (m_values.First == null)
+            {
+                return slice.Complete;
+            }
+
+            // restart processing from where it left off.
+            LinkedListNode<DataValue> start = m_values.First;
+
+            if (!TimeFlowsBackward && slice.LastProcessedValue != null)
+            {
+                start = slice.LastProcessedValue.Next;
+            }
+
+            // reset the begin bound each time we go through the values.
+            if (TimeFlowsBackward)
+            {
+                slice.Begin = null;
+            }
+
+            // initialize slice from value list.
+            for (LinkedListNode<DataValue> ii = start; ii != null; ii = ii.Next)
+            {
+                if (TimeFlowsBackward)
+                {
+                    // check if before the beginning of the slice.
+                    if (CompareTimestamps(slice.StartTime, ii) >= 0)
+                    {
+                        if (StatusCode.IsNotBad(ii.Value.StatusCode))
+                        {
+                            slice.NonBadEarlyBound = ii;
+                        }
+
+                        if (IsGood(ii.Value))
+                        {
+                            slice.SecondEarlyBound = slice.EarlyBound;
+                            slice.EarlyBound = ii;
+                        }
+
+                        continue;
+                    }
+
+                    // check if after the end if the slice.
+                    if (CompareTimestamps(slice.EndTime, ii) < 0)
+                    {
+                        if (IsGood(ii.Value))
+                        {
+                            slice.LateBound = ii;
+                            break;
+                        }
+
+                        continue;
+                    }
+
+                    // save first value in the slice.
+                    slice.End ??= ii;
+
+                    // save end of slice.
+                    if (slice.Begin == null)
+                    {
+                        slice.Begin = ii;
+                        slice.LastProcessedValue = ii;
+                    }
+                }
+                else
+                {
+                    // check if before the beginning of the slice.
+                    if (CompareTimestamps(slice.StartTime, ii) > 0)
+                    {
+                        if (StatusCode.IsNotBad(ii.Value.StatusCode))
+                        {
+                            slice.NonBadEarlyBound = ii;
+                        }
+
+                        if (IsGood(ii.Value))
+                        {
+                            slice.SecondEarlyBound = slice.EarlyBound;
+                            slice.EarlyBound = ii;
+                            slice.LastProcessedValue = ii;
+                        }
+
+                        continue;
+                    }
+
+                    // check if after the end if the slice.
+                    if (CompareTimestamps(slice.EndTime, ii) < 0)
+                    {
+                        if (IsGood(ii.Value))
                         {
                             slice.LateBound = ii;
                             slice.LastProcessedValue = ii;
@@ -1390,7 +1584,22 @@ namespace Opc.Ua.Server
         /// <param name="timestamp">The timestamp.</param>
         /// <param name="reference">The timeslice that contains the timestamp.</param>
         /// <returns>The interpolated value.</returns>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue Interpolate(DateTime timestamp, TimeSlice reference)
+        {
+            return m_part13Rules
+                ? InterpolatePart13(timestamp, reference)
+                : InterpolateMaster378(timestamp, reference);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of Interpolate, used by the standard calculators.
+        /// </summary>
+        private DataValue InterpolatePart13(DateTime timestamp, TimeSlice reference)
         {
             // a Bad raw value on the timestamp is skipped (Part 13 Table 52); an Uncertain one is
             // the bound, since TreatUncertainAsBad does not apply to bounds (Mantis 11462).
@@ -1501,6 +1710,104 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The 1.5.378 implementation of Interpolate, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue InterpolateMaster378(DateTime timestamp, TimeSlice reference)
+        {
+            for (LinkedListNode<DataValue> ii = m_values.First; ii != null; ii = ii.Next)
+            {
+                int comparison = CompareTimestamps(timestamp, ii);
+
+                if (comparison == 0)
+                {
+                    if (StatusCode.IsNotBad(ii.Value.StatusCode))
+                    {
+                        return ii.Value;
+                    }
+
+                    break;
+                }
+
+                if (comparison < 0)
+                {
+                    break;
+                }
+            }
+
+            var slice = new TimeSlice { StartTime = timestamp, EndTime = timestamp };
+            UpdateSlice(slice);
+
+            // check for value at the timestamp.
+            if (slice.Begin != null && IsGood(slice.Begin.Value))
+            {
+                return slice.Begin.Value;
+            }
+
+            bool stepped = Stepped;
+
+            DataValue dataValue;
+            // check if the required bounds are available.
+            if (!Stepped)
+            {
+                // check if sloped interpolation is possible.
+                if (slice.EarlyBound != null && slice.LateBound != null)
+                {
+                    dataValue = SlopedInterpolate(
+                        timestamp,
+                        slice.EarlyBound.Value,
+                        slice.LateBound.Value);
+
+                    if (!ReferenceEquals(slice.EarlyBound.Next, slice.LateBound))
+                    {
+                        dataValue.StatusCode = dataValue.StatusCode
+                            .SetCodeBits(StatusCodes.UncertainDataSubNormal);
+                    }
+
+                    return dataValue;
+                }
+
+                // check if extrapolation is possible.
+                if (slice.EarlyBound != null)
+                {
+                    if (Configuration.UseSlopedExtrapolation &&
+                        slice.SecondEarlyBound != null)
+                    {
+                        UsingExtrapolation = true;
+                        dataValue = SlopedInterpolate(
+                            timestamp,
+                            slice.SecondEarlyBound.Value,
+                            slice.EarlyBound.Value);
+                        dataValue.StatusCode = dataValue.StatusCode
+                            .SetCodeBits(StatusCodes.UncertainDataSubNormal);
+                        return dataValue;
+                    }
+
+                    // do stepped extrapolation.
+                    stepped = true;
+                }
+            }
+
+            // do stepped interpolation.
+            if (stepped && slice.EarlyBound != null)
+            {
+                dataValue = SteppedInterpolate(timestamp, slice.EarlyBound.Value);
+
+                if (slice.EarlyBound.Next == null ||
+                    CompareTimestamps(timestamp, slice.EarlyBound.Next) > 0)
+                {
+                    UsingExtrapolation = true;
+                    dataValue.StatusCode = dataValue.StatusCode
+                        .SetCodeBits(StatusCodes.UncertainDataSubNormal);
+                }
+
+                return dataValue;
+            }
+
+            // no data found.
+            return GetNoDataValue(timestamp);
+        }
+
+        /// <summary>
         /// Calculate the value at the timestamp using slopped interpolation.
         /// </summary>
         public static DataValue SteppedInterpolate(DateTime timestamp, DataValue earlyBound)
@@ -1595,6 +1902,18 @@ namespace Opc.Ua.Server
             if (earlyBound is null)
             {
                 throw new ArgumentNullException(nameof(earlyBound));
+            }
+
+            // two values with the same timestamp do not define a line (with sloped extrapolation the
+            // last two values before the timestamp can be duplicates): as when only one value is
+            // found before the timestamp, the later value is extended (SteppedExtrapolation, Part 13
+            // §3.1.8), instead of an infinite or NaN slope.
+            if (lateBound != null &&
+                StatusCode.IsNotBad(earlyBound.StatusCode) &&
+                StatusCode.IsNotBad(lateBound.StatusCode) &&
+                lateBound.SourceTimestamp == earlyBound.SourceTimestamp)
+            {
+                return SteppedInterpolate(timestamp, lateBound);
             }
 
             try
@@ -1729,9 +2048,104 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Returns the simple bound for the timestamp, converted to the variable's original type.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue GetSimpleBound(DateTime timestamp, TimeSlice slice)
         {
+            return m_part13Rules
+                ? GetSimpleBoundPart13(timestamp, slice)
+                : GetSimpleBoundMaster378(timestamp, slice);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of GetSimpleBound, used by the standard calculators.
+        /// </summary>
+        private DataValue GetSimpleBoundPart13(DateTime timestamp, TimeSlice slice)
+        {
             return GetSimpleBound(timestamp, slice, true);
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of GetSimpleBound, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue GetSimpleBoundMaster378(DateTime timestamp, TimeSlice slice)
+        {
+            // choose the start point
+            LinkedListNode<DataValue> start = slice.EarlyBound ?? m_values.First;
+
+            // look for a raw value at or immediately before the timestamp.
+            LinkedListNode<DataValue> startBound = start;
+
+            for (LinkedListNode<DataValue> ii = start; ii != null; ii = ii.Next)
+            {
+                // check for an exact match.
+                if (CompareTimestamps(timestamp, ii) == 0)
+                {
+                    return new DataValue(ii.Value);
+                }
+
+                // looking for an end bound.
+                if (CompareTimestamps(timestamp, ii) < 0)
+                {
+                    // only can find an end bound.
+                    if (ii.Previous == null)
+                    {
+                        return GetNoDataValue(timestamp);
+                    }
+
+                    startBound = ii.Previous;
+                    break;
+                }
+
+                // update start bound.
+                startBound = ii;
+            }
+
+            // check if no data found or if start bound is bad..
+            if (startBound == null || !IsGood(startBound.Value))
+            {
+                return GetNoDataValue(timestamp);
+            }
+
+            // look for an end bound.
+            bool revertToStepped = false;
+            LinkedListNode<DataValue> endBound = startBound.Next;
+
+            if (!Stepped)
+            {
+                if (endBound != null)
+                {
+                    // do sloped interpolation if two good bounds exist.
+                    if (IsGood(endBound.Value))
+                    {
+                        return SlopedInterpolate(timestamp, startBound.Value, endBound.Value);
+                    }
+                }
+
+                // have to use stepped because end bound is not good.
+                revertToStepped = true;
+            }
+
+            // check if end of data.
+            if (startBound.Next == null)
+            {
+                return GetNoDataValue(timestamp);
+            }
+
+            // do stepped interpolation for all other cases.
+            DataValue value = SteppedInterpolate(timestamp, startBound.Value);
+
+            // need to make it uncertain if interpolation was required but not used.
+            if (StatusCode.IsGood(value.StatusCode) && revertToStepped)
+            {
+                value.StatusCode = StatusCodes.UncertainDataSubNormal;
+                value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Interpolated);
+            }
+
+            return value;
         }
 
         /// <summary>
@@ -1842,7 +2256,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Returns the values in the list with simple bounds.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected List<DataValue> GetValuesWithSimpleBounds(TimeSlice slice)
+        {
+            return m_part13Rules
+                ? GetValuesWithSimpleBoundsPart13(slice)
+                : GetValuesWithSimpleBoundsMaster378(slice);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of GetValuesWithSimpleBounds, used by the standard calculators.
+        /// </summary>
+        private List<DataValue> GetValuesWithSimpleBoundsPart13(TimeSlice slice)
         {
             // check if slice is beyond end of available data.
             if (CompareTimestamps(slice.StartTime, m_values.Last) > 0 ||
@@ -1877,6 +2306,53 @@ namespace Opc.Ua.Server
 
             // add the end point.
             DataValue endBound = GetSimpleBound(slice.EndTime, slice, useOriginalType: false);
+
+            if (endBound != null)
+            {
+                values.Add(endBound);
+            }
+
+            return values;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of GetValuesWithSimpleBounds, for classes derived from the standard calculators.
+        /// </summary>
+        private List<DataValue> GetValuesWithSimpleBoundsMaster378(TimeSlice slice)
+        {
+            // check if slice is beyond end of available data.
+            if (CompareTimestamps(slice.StartTime, m_values.Last) > 0 ||
+                CompareTimestamps(slice.EndTime, m_values.First) < 0)
+            {
+                return null;
+            }
+
+            var values = new List<DataValue>();
+
+            // add the start point.
+            DataValue startBound = GetSimpleBound(slice.StartTime, slice);
+
+            if (startBound != null)
+            {
+                values.Add(startBound);
+            }
+
+            // initialize slice from value list.
+            for (LinkedListNode<DataValue> ii = slice.Begin; ii != null; ii = ii.Next)
+            {
+                if (CompareTimestamps(slice.EndTime, ii) <= 0)
+                {
+                    break;
+                }
+
+                if (CompareTimestamps(slice.StartTime, ii) < 0)
+                {
+                    values.Add(ii.Value);
+                }
+            }
+
+            // add the end point.
+            DataValue endBound = GetSimpleBound(slice.EndTime, slice);
 
             if (endBound != null)
             {
@@ -2017,7 +2493,25 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Returns the values in the list with simple bounds.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected List<SubRegion> GetRegionsInValueSet(
+            List<DataValue> values,
+            bool ignoreBadData,
+            bool useSteppedCalculations)
+        {
+            return m_part13Rules
+                ? GetRegionsInValueSetPart13(values, ignoreBadData, useSteppedCalculations)
+                : GetRegionsInValueSetMaster378(values, ignoreBadData, useSteppedCalculations);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of GetRegionsInValueSet, used by the standard calculators.
+        /// </summary>
+        private List<SubRegion> GetRegionsInValueSetPart13(
             List<DataValue> values,
             bool ignoreBadData,
             bool useSteppedCalculations)
@@ -2169,6 +2663,149 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The 1.5.378 implementation of GetRegionsInValueSet, for classes derived from the standard calculators.
+        /// </summary>
+        private List<SubRegion> GetRegionsInValueSetMaster378(
+            List<DataValue> values,
+            bool ignoreBadData,
+            bool useSteppedCalculations)
+        {
+            // nothing to do if no data.
+            if (values == null)
+            {
+                return null;
+            }
+
+            SubRegion currentRegion = null;
+            var regions = new List<SubRegion>();
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                double currentValue = 0;
+                DateTime currentTime = values[ii].SourceTimestamp;
+                StatusCode currentStatus = values[ii].StatusCode;
+
+                // convert to doubles to facilitate numeric calculations.
+                if (StatusCode.IsNotBad(currentStatus))
+                {
+                    try
+                    {
+                        currentValue = CastToDouble(values[ii]);
+                    }
+                    catch (Exception)
+                    {
+                        currentStatus = StatusCodes.BadTypeMismatch;
+                    }
+                }
+                else
+                {
+                    // use the previous value if end of region is bad.
+                    if (currentRegion != null)
+                    {
+                        currentValue = currentRegion.StartValue;
+                    }
+                }
+
+                // some aggregates ignore bad data so remove them from the set.
+                if (ignoreBadData)
+                {
+                    // always keep the first region.
+                    if (currentRegion != null)
+                    {
+                        if (!IsGood(values[ii]))
+                        {
+                            // set the status to sub normal if bad end data ignored.
+                            if (StatusCode.IsNotBad(currentRegion.StatusCode))
+                            {
+                                currentRegion.StatusCode = StatusCodes.UncertainDataSubNormal;
+                            }
+
+                            // skip everything but the endpoint.
+                            if (ii < values.Count - 1)
+                            {
+                                continue;
+                            }
+                        }
+                        else if (!useSteppedCalculations &&
+                            StatusCode.IsNotGood(values[ii].StatusCode))
+                        {
+                            currentRegion.StatusCode = StatusCodes.UncertainDataSubNormal;
+                        }
+                    }
+                }
+
+                if (currentRegion != null)
+                {
+                    // if using stepped calculations the end value is not used.
+                    if (useSteppedCalculations)
+                    {
+                        currentRegion.EndValue = currentRegion.StartValue;
+                    }
+                    // using interpolated calculations means the end affects the status of the current region.
+                    else if (IsGood(values[ii]))
+                    {
+                        // handle case with uncertain end point.
+                        if (StatusCode.IsNotGood(values[ii].StatusCode) &&
+                            StatusCode.IsNotBad(currentRegion.StatusCode))
+                        {
+                            currentRegion.StatusCode = StatusCodes.UncertainDataSubNormal;
+                        }
+
+                        currentRegion.EndValue = currentValue;
+                    }
+                    else
+                    {
+                        if (StatusCode.IsNotBad(currentRegion.StatusCode))
+                        {
+                            currentRegion.StatusCode = StatusCodes.UncertainDataSubNormal;
+                        }
+
+                        if (ignoreBadData && StatusCode.IsNotBad(currentStatus))
+                        {
+                            currentRegion.EndValue = currentValue;
+                        }
+                    }
+
+                    // if at end of data then duration is 1 tick.
+                    // must be end of data if start of region is good yet end bound is bad.
+                    if (!ignoreBadData &&
+                        IsGood(currentRegion.DataPoint) &&
+                        currentStatus == StatusCodes.BadNoData &&
+                        ii == values.Count - 1)
+                    {
+                        currentRegion.Duration = 1;
+                    }
+                    // calculate region span.
+                    else
+                    {
+                        // set uncertain status to bad if treat uncertain as bad is true.
+                        if (StatusCode.IsUncertain(currentStatus) && !IsGood(values[ii]))
+                        {
+                            currentStatus = StatusCodes.BadNoData;
+                        }
+
+                        currentRegion.Duration = (currentTime - currentRegion.StartTime)
+                            .TotalMilliseconds;
+                    }
+
+                    regions.Add(currentRegion);
+                }
+
+                // start a new region.
+                currentRegion = new SubRegion
+                {
+                    StartValue = currentValue,
+                    EndValue = currentValue,
+                    StartTime = currentTime,
+                    StatusCode = currentStatus,
+                    DataPoint = values[ii]
+                };
+            }
+
+            return regions;
+        }
+
+        /// <summary>
         /// Calculates the value based status code for the slice. A Good value counts as Good and a
         /// Bad value as Bad. An Uncertain value counts as Bad with TreatUncertainAsBad = True
         /// (Part 13 §4.2.1.2, PercentDataBad) and otherwise as neither Good nor Bad, since the value
@@ -2178,7 +2815,25 @@ namespace Opc.Ua.Server
         /// <param name="slice">The time slice.</param>
         /// <param name="values">The values in the slice.</param>
         /// <param name="statusCode">The status code to update.</param>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected StatusCode GetValueBasedStatusCode(
+            TimeSlice slice,
+            List<DataValue> values,
+            StatusCode statusCode)
+        {
+            return m_part13Rules
+                ? GetValueBasedStatusCodePart13(slice, values, statusCode)
+                : GetValueBasedStatusCodeMaster378(slice, values, statusCode);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of GetValueBasedStatusCode, used by the standard calculators.
+        /// </summary>
+        private StatusCode GetValueBasedStatusCodePart13(
             TimeSlice slice,
             List<DataValue> values,
             StatusCode statusCode)
@@ -2227,6 +2882,54 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The 1.5.378 implementation of GetValueBasedStatusCode, for classes derived from the standard calculators.
+        /// </summary>
+        private StatusCode GetValueBasedStatusCodeMaster378(
+            TimeSlice slice,
+            List<DataValue> values,
+            StatusCode statusCode)
+        {
+            // compute the total good/bad/uncertain.
+            double badCount = 0;
+            double goodCount = 0;
+            double totalCount = 0;
+
+            for (int ii = 0; ii < values.Count; ii++)
+            {
+                totalCount++;
+
+                if (StatusCode.IsBad(values[ii].StatusCode))
+                {
+                    badCount++;
+                    continue;
+                }
+
+                if (StatusCode.IsGood(values[ii].StatusCode))
+                {
+                    goodCount++;
+                }
+            }
+
+            if (totalCount == 0 || goodCount / totalCount * 100 >= Configuration.PercentDataGood)
+            {
+                // good if the good count is greater than or equal to the configured threshold.
+                statusCode = statusCode.SetCodeBits(StatusCodes.Good);
+            }
+            else if (badCount / totalCount * 100 >= Configuration.PercentDataBad)
+            {
+                // bad if the bad count is greater than or equal to the configured threshold.
+                statusCode = StatusCodes.Bad;
+            }
+            else
+            {
+                // uncertain if did not meet the Good or Bad requirements
+                statusCode = statusCode.SetCodeBits(StatusCodes.UncertainDataSubNormal);
+            }
+
+            return statusCode;
+        }
+
+        /// <summary>
         /// Calculates the status code for the slice
         /// </summary>
         protected StatusCode GetTimeBasedStatusCode(
@@ -2248,7 +2951,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculates the status code for the slice
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected StatusCode GetTimeBasedStatusCode(List<SubRegion> regions, StatusCode statusCode)
+        {
+            return m_part13Rules
+                ? GetTimeBasedStatusCodePart13(regions, statusCode)
+                : GetTimeBasedStatusCodeMaster378(regions, statusCode);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of GetTimeBasedStatusCode, used by the standard calculators.
+        /// </summary>
+        private StatusCode GetTimeBasedStatusCodePart13(List<SubRegion> regions, StatusCode statusCode)
         {
             // check for empty set.
             if (regions == null || regions.Count == 0)
@@ -2306,6 +3024,62 @@ namespace Opc.Ua.Server
             return statusCode;
         }
 
+        /// <summary>
+        /// The 1.5.378 implementation of GetTimeBasedStatusCode, for classes derived from the standard calculators.
+        /// </summary>
+        private StatusCode GetTimeBasedStatusCodeMaster378(List<SubRegion> regions, StatusCode statusCode)
+        {
+            // check for empty set.
+            if (regions == null || regions.Count == 0)
+            {
+                return StatusCodes.BadNoData;
+            }
+
+            // compute the total good/bad/uncertain.
+            double badDuration = 0;
+            double goodDuration = 0;
+            double totalDuration = 0;
+
+            foreach (SubRegion region in regions)
+            {
+                totalDuration += region.Duration;
+
+                if (StatusCode.IsBad(region.StatusCode))
+                {
+                    badDuration += region.Duration;
+                    continue;
+                }
+
+                // Take into account the Uncertain status code
+                if (StatusCode.IsGood(region.StatusCode) ||
+                    (!Configuration.TreatUncertainAsBad &&
+                        StatusCode.IsUncertain(region.StatusCode)))
+                {
+                    goodDuration += region.Duration;
+                }
+            }
+
+            if (totalDuration == 0 ||
+                goodDuration / totalDuration * 100 >= Configuration.PercentDataGood)
+            {
+                // good if the good duration is greater than or equal to the configured threshold.
+                statusCode = statusCode.SetCodeBits(StatusCodes.Good);
+            }
+            else if (badDuration / totalDuration * 100 >= Configuration.PercentDataBad)
+            {
+                // bad if the bad duration is greater than or equal to the configured threshold.
+                statusCode = StatusCodes.Bad;
+            }
+            else
+            {
+                // uncertain if did not meet the Good or Bad requirements
+                statusCode = statusCode.SetCodeBits(StatusCodes.UncertainDataSubNormal);
+            }
+
+            // always calculated.
+            return statusCode;
+        }
+
         private readonly ILogger m_logger;
         private readonly LinkedList<DataValue> m_values;
         private readonly List<DateTime> m_annotations = [];
@@ -2314,6 +3088,9 @@ namespace Opc.Ua.Server
         private DateTime m_startOfData;
         private DateTime m_endOfData;
         private readonly bool m_stepped;
+        private readonly bool m_part13Rules;
+        private DateTime m_legacyStartOfData;
+        private DateTime m_legacyEndOfData;
         private readonly bool m_numericOnly;
         private readonly AggregateManager.AggregateDataTypes m_validDataTypes;
         private readonly ValueInputs m_valueInputs;

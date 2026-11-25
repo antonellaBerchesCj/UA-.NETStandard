@@ -56,9 +56,10 @@ namespace Opc.Ua.Server
             bool stepped,
             AggregateConfiguration configuration,
             ITelemetryContext telemetry)
-            : base(aggregateId, startTime, endTime, processingInterval, stepped && !AlwaysSloped(aggregateId), configuration, telemetry)
+            : base(aggregateId, startTime, endTime, processingInterval, stepped, configuration, telemetry)
         {
             SetPartialBit = aggregateId != ObjectIds.AggregateFunction_Average;
+            AlwaysSloped = IsAlwaysSloped(aggregateId);
 
             // TimeAverage and Total return a Double: interpolated bounds stay real values
             // instead of being converted to the raw data type (Part 13 §3.1.8, Table 50).
@@ -70,7 +71,7 @@ namespace Opc.Ua.Server
         /// Values, also for a Stepped variable (Part 13 §5.4.3.6, §5.4.3.8: Total is TimeAverage x
         /// ProcessingInterval). TimeAverage2 and Total2 follow the Stepped attribute.
         /// </summary>
-        private static bool AlwaysSloped(NodeId aggregateId)
+        private static bool IsAlwaysSloped(NodeId aggregateId)
         {
             return aggregateId == ObjectIds.AggregateFunction_TimeAverage ||
                 aggregateId == ObjectIds.AggregateFunction_Total;
@@ -165,7 +166,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculates the StdDev, Variance, StdDev2 and Variance2 aggregates for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeTimeAverage(TimeSlice slice, bool useSimpleBounds, int valueType)
+        {
+            return UsesPart13Rules
+                ? ComputeTimeAveragePart13(slice, useSimpleBounds, valueType)
+                : ComputeTimeAverageMaster378(slice, useSimpleBounds, valueType);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeTimeAverage, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeTimeAveragePart13(TimeSlice slice, bool useSimpleBounds, int valueType)
         {
             // get the values in the slice.
             List<DataValue> values;
@@ -225,10 +241,13 @@ namespace Opc.Ua.Server
                 // an interval that holds only Bad raw values or Bad_NoData bounds has no usable data
                 // and stays Bad_NoData (Annex A Historian1 [12:00:40, 12:00:45)).
                 // Without Good data no value can be calculated, so the result is Bad whatever the
-                // PercentTime status of the regions would be.
+                // PercentTime status of the regions would be. A region whose value cannot be
+                // converted (a non-Bad sample without a value) has no data to use either, so an
+                // interval that holds only such data is Bad_NoData, as for TimeAverage and Average.
                 if (useSimpleBounds && regions.Exists(region =>
                     region.Duration > 0 &&
                     region.DataPoint != null &&
+                    region.StatusCode.CodeBits != StatusCodes.BadAggregateInvalidInputs &&
                     StatusCode.IsNotBad(region.DataPoint.StatusCode)))
                 {
                     return new DataValue(
@@ -238,6 +257,101 @@ namespace Opc.Ua.Server
                         GetTimestamp(slice));
                 }
 
+                return GetNoDataValue(slice);
+            }
+
+            // select the result.
+            double result = 0;
+
+            switch (valueType)
+            {
+                case 1:
+                    result = total / totalDuration;
+                    break;
+                case 2:
+                    result = total;
+                    break;
+                default:
+                    Debug.Fail($"Unexpected value type {valueType}");
+                    break;
+            }
+
+            // set the timestamp and status.
+            var value = new DataValue
+            {
+                WrappedValue = new Variant(result, TypeInfo.Scalars.Double),
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+
+            if (useSimpleBounds)
+            {
+                value.StatusCode = GetTimeBasedStatusCode(regions, value.StatusCode);
+            }
+            else
+            {
+                value.StatusCode = StatusCodes.Good;
+
+                if (nonGoodRegionsExists)
+                {
+                    value.StatusCode = StatusCodes.UncertainDataSubNormal;
+                }
+            }
+
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+
+            // return result.
+            return value;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of ComputeTimeAverage, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeTimeAverageMaster378(TimeSlice slice, bool useSimpleBounds, int valueType)
+        {
+            // get the values in the slice.
+            List<DataValue> values;
+            if (useSimpleBounds)
+            {
+                values = GetValuesWithSimpleBounds(slice);
+            }
+            else
+            {
+                values = GetValuesWithInterpolatedBounds(slice);
+            }
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            // get the regions.
+            List<SubRegion> regions = GetRegionsInValueSet(values, !useSimpleBounds, Stepped);
+
+            double total = 0;
+            double totalDuration = 0;
+            bool nonGoodRegionsExists = false;
+
+            for (int ii = 0; ii < regions.Count; ii++)
+            {
+                double duration = regions[ii].Duration / 1000.0;
+
+                if (StatusCode.IsNotBad(regions[ii].StatusCode))
+                {
+                    total += (regions[ii].StartValue + regions[ii].EndValue) * duration / 2;
+                    totalDuration += duration;
+                }
+
+                if (StatusCode.IsNotGood(regions[ii].StatusCode))
+                {
+                    nonGoodRegionsExists = true;
+                }
+            }
+
+            // check if no good data.
+            if (totalDuration == 0)
+            {
                 return GetNoDataValue(slice);
             }
 

@@ -93,7 +93,22 @@ namespace Opc.Ua.Server
         /// <summary>
         /// Calculates the DurationGood and DurationBad aggregates for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeDurationGoodBad(TimeSlice slice, bool isBad, bool usePercent)
+        {
+            return UsesPart13Rules
+                ? ComputeDurationGoodBadPart13(slice, isBad, usePercent)
+                : ComputeDurationGoodBadMaster378(slice, isBad, usePercent);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeDurationGoodBad, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeDurationGoodBadPart13(TimeSlice slice, bool isBad, bool usePercent)
         {
             // get the values in the slice.
             List<DataValue> values = GetValuesWithSimpleBounds(slice);
@@ -167,9 +182,83 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
+        /// The 1.5.378 implementation of ComputeDurationGoodBad, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeDurationGoodBadMaster378(TimeSlice slice, bool isBad, bool usePercent)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValuesWithSimpleBounds(slice);
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            // get the regions.
+            List<SubRegion> regions = GetRegionsInValueSet(values, false, true);
+
+            double duration = 0;
+            double total = 0;
+
+            for (int ii = 0; ii < regions.Count; ii++)
+            {
+                total += regions[ii].Duration;
+
+                if (isBad)
+                {
+                    if (StatusCode.IsBad(regions[ii].StatusCode) ||
+                        (Configuration.TreatUncertainAsBad &&
+                            StatusCode.IsUncertain(regions[ii].StatusCode)))
+                    {
+                        duration += regions[ii].Duration;
+                    }
+                }
+                else if (StatusCode.IsGood(regions[ii].StatusCode) ||
+                    (!Configuration.TreatUncertainAsBad &&
+                        StatusCode.IsUncertain(regions[ii].StatusCode)))
+                {
+                    duration += regions[ii].Duration;
+                }
+            }
+
+            if (usePercent)
+            {
+                duration = duration / total * 100;
+            }
+
+            // set the timestamp and status.
+            var value = new DataValue
+            {
+                WrappedValue = new Variant(duration, TypeInfo.Scalars.Double),
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+
+            // return result.
+            return value;
+        }
+
+        /// <summary>
         /// Calculates the DurationGood and DurationBad aggregates for the timeslice.
         /// </summary>
+        /// <remarks>
+        /// The standard calculators of this library use the OPC 10000-13 rules of this member. A
+        /// class derived from them (a custom calculator) gets its 1.5.378 meaning, so custom
+        /// calculators keep their results.
+        /// </remarks>
         protected DataValue ComputeWorstQuality(TimeSlice slice, bool includeBounds)
+        {
+            return UsesPart13Rules
+                ? ComputeWorstQualityPart13(slice, includeBounds)
+                : ComputeWorstQualityMaster378(slice, includeBounds);
+        }
+
+        /// <summary>
+        /// The OPC 10000-13 implementation of ComputeWorstQuality, used by the standard calculators.
+        /// </summary>
+        private DataValue ComputeWorstQualityPart13(TimeSlice slice, bool includeBounds)
         {
             // get the values in the slice.
             List<DataValue> values = GetValues(slice);
@@ -207,6 +296,102 @@ namespace Opc.Ua.Server
 
             for (int ii = 0; ii < values.Count; ii++)
             {
+                StatusCode quality = values[ii].StatusCode;
+
+                if (StatusCode.IsBad(quality))
+                {
+                    badQualityCount++;
+
+                    if (StatusCode.IsNotBad(worstQuality))
+                    {
+                        worstQuality = quality.CodeBits;
+                    }
+
+                    continue;
+                }
+
+                if (StatusCode.IsUncertain(quality))
+                {
+                    uncertainQualityCount++;
+
+                    if (StatusCode.IsGood(worstQuality))
+                    {
+                        worstQuality = quality.CodeBits;
+                    }
+                }
+                else
+                {
+                    goodQualityCount++;
+                }
+            }
+
+            // set the timestamp and status.
+            var value = new DataValue
+            {
+                WrappedValue = new Variant(worstQuality, TypeInfo.Scalars.StatusCode),
+                SourceTimestamp = GetTimestamp(slice),
+                ServerTimestamp = GetTimestamp(slice)
+            };
+            value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+
+            if ((StatusCode.IsBad(worstQuality) && badQualityCount > 1) ||
+                (StatusCode.IsUncertain(worstQuality) && uncertainQualityCount > 1) ||
+                (StatusCode.IsGood(worstQuality) && goodQualityCount > 1))
+            {
+                value.StatusCode = value.StatusCode.SetAggregateBits(
+                    value.StatusCode.AggregateBits | AggregateBits.MultipleValues);
+            }
+
+            // return result.
+            return value;
+        }
+
+        /// <summary>
+        /// The 1.5.378 implementation of ComputeWorstQuality, for classes derived from the standard calculators.
+        /// </summary>
+        private DataValue ComputeWorstQualityMaster378(TimeSlice slice, bool includeBounds)
+        {
+            // get the values in the slice.
+            List<DataValue> values = GetValues(slice);
+
+            if (includeBounds && values != null)
+            {
+                DateTime startTime = GetTimestamp(slice);
+                DataValue startBound = GetSimpleBound(startTime, slice);
+                int startIndex = TimeFlowsBackward ? values.Count - 1 : 0;
+
+                if (startBound != null &&
+                    (values.Count == 0 || values[startIndex].SourceTimestamp != startTime))
+                {
+                    if (TimeFlowsBackward)
+                    {
+                        values.Add(startBound);
+                    }
+                    else
+                    {
+                        values.Insert(0, startBound);
+                    }
+                }
+            }
+
+            // check for empty slice.
+            if (values == null || values.Count == 0)
+            {
+                return GetNoDataValue(slice);
+            }
+
+            // get the regions.
+            _ = GetRegionsInValueSet(values, false, true);
+
+            int firstIndex = TimeFlowsBackward ? values.Count - 1 : 0;
+            StatusCode worstQuality = values[firstIndex].StatusCode.CodeBits;
+            int badQualityCount = 0;
+            int uncertainQualityCount = 0;
+            int goodQualityCount = 0;
+
+            for (int index = 0; index < values.Count; index++)
+            {
+                int ii = TimeFlowsBackward ? values.Count - 1 - index : index;
                 StatusCode quality = values[ii].StatusCode;
 
                 if (StatusCode.IsBad(quality))
