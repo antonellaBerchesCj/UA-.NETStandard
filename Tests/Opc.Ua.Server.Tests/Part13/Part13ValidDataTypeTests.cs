@@ -410,6 +410,36 @@ namespace Opc.Ua.Server.Tests.Part13
         }
 
         /// <summary>
+        /// With TreatUncertainAsBad = True an Uncertain raw value cannot form a bound (§3.1.7, §3.1.8,
+        /// §3.1.9), so an Uncertain String next to a bound is not read; with False it forms the bound
+        /// and makes the interval Bad_AggregateInvalidInputs. Raw: 1 at -5 s, 2 at 6 s, 3 at 14 s and
+        /// the String before the start bound (-2 s) or after the end bound (12 s); interval
+        /// [0 s, 10 s), sloped.
+        /// </summary>
+        [TestCase("Interpolative", -2)]
+        [TestCase("TimeAverage", -2)]
+        [TestCase("TimeAverage", 12)]
+        [TestCase("Minimum2", -2)]
+        [TestCase("Maximum2", 12)]
+        [TestCase("DeltaBounds", -2)]
+        [TestCase("DeltaBounds", 12)]
+        public void AnUncertainStringNextToABoundIsReadOnlyIfItCanFormTheBound(string aggregateName, int stringSeconds)
+        {
+            DataValue text = Sample(stringSeconds, new Variant("x"), StatusCodes.UncertainDataSubNormal);
+            DataValue[] raw = stringSeconds < 0
+                ? new[] { Sample(-5, 1), text, Sample(6, 2), Sample(14, 3) }
+                : new[] { Sample(-5, 1), Sample(6, 2), text, Sample(14, 3) };
+
+            DataValue read = RunOne(aggregateName, false, false, raw);
+            Assert.That(read.StatusCode.CodeBits, Is.EqualTo(StatusCodes.BadAggregateInvalidInputs),
+                aggregateName + ", TreatUncertainAsBad = False: " + AggregateResultComparer.FormatStatus(read.StatusCode));
+
+            DataValue notRead = RunOne(aggregateName, false, true, raw);
+            Assert.That(notRead.StatusCode.CodeBits, Is.Not.EqualTo(StatusCodes.BadAggregateInvalidInputs),
+                aggregateName + ", TreatUncertainAsBad = True: " + AggregateResultComparer.FormatStatus(notRead.StatusCode));
+        }
+
+        /// <summary>
         /// The data type check reads the values of an interval only once a value of an unsupported
         /// data type has been queued. A String queued after the first interval was calculated, as on a
         /// MonitoredItem, makes the interval that reads it Bad_AggregateInvalidInputs, and the

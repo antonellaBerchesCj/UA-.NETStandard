@@ -331,20 +331,6 @@ namespace Opc.Ua.Server.Tests.Part13
                     e.ValueOpen = true;
                 }),
             new Rule(
-                "TA-BOUNDS-IGNORE-TUAB",
-                "3.1.8, 5.4.3.6, 5.4.3.8: TimeAverage and Total use Interpolated Bounding Values, and TreatUncertainAsBad " +
-                "does not apply to bounds (WG answer to Mantis 11462): with TreatUncertainAsBad = True a bound next to an " +
-                "Uncertain raw value is interpolated from it. The value is computed from the raw data: a sloped line from " +
-                "the start bound through the Good raw values to the end bound (the other raw values are left out, as in " +
-                "1.5.378).",
-                r => IsOneOf(r.Aggregate, "TimeAverage", "Total") && r.TreatUncertainAsBad &&
-                    InterpolatedBound(r, r.Early) != null && InterpolatedBound(r, r.Late) != null &&
-                    (InterpolatedBoundUsesUncertain(r, r.Early) || InterpolatedBoundUsesUncertain(r, r.Late)),
-                (r, e) => {
-                    double area = SlopedArea(r);
-                    e.Value = Number(r.Aggregate == "Total" ? area : area / (r.Late - r.Early));
-                }),
-            new Rule(
                 "MINMAX-UNCERTAIN-STATUS",
                 "Tables 58-62: Uncertain_DataSubNormal if Bad values (or, with TreatUncertainAsBad = True, Uncertain " +
                 "values) exist, or if an Uncertain value lies beyond the Good result; Calculated is set when the " +
@@ -389,8 +375,8 @@ namespace Opc.Ua.Server.Tests.Part13
             new Rule(
                 "BOUND-SIMPLE-BOUNDING-VALUE",
                 "3.1.9, Tables 76, 77: StartBound and EndBound return the Simple Bounding Value with its status " +
-                "(Bound Uncertain: Same as bound); TreatUncertainAsBad does not apply to bounds, so an Uncertain " +
-                "raw value is used (WG answer to Mantis 11462).",
+                "(Bound Uncertain: Same as bound); TreatUncertainAsBad decides whether an Uncertain raw value can " +
+                "form the bound (3.1.7).",
                 r => IsOneOf(r.Aggregate, "StartBound", "EndBound"),
                 (r, e) => {
                     bool start = r.Aggregate == "StartBound";
@@ -452,7 +438,7 @@ namespace Opc.Ua.Server.Tests.Part13
 
                     if (!r.Real.Any(p => p.T == r.Early))
                     {
-                        codes.Insert(0, SimpleBound(r, r.Early).Code);
+                        codes.Insert(0, SimpleBound(r, r.Early, ignoreTreatUncertainAsBad: true).Code);
                     }
 
                     uint worst = codes.OrderByDescending(Severity).First();
@@ -511,13 +497,6 @@ namespace Opc.Ua.Server.Tests.Part13
 
                     e.AddBits(kCalculated);
                 }),
-            new Rule(
-                "INTERPOLATIVE-BOUND-IGNORES-TUAB",
-                "3.1.8, Table 52: Interpolative returns the Interpolated Bounding Value, and TreatUncertainAsBad does " +
-                "not apply to bounds (WG answer to Mantis 11462): an Uncertain neighbour is used, so the result is the " +
-                "result of the same interval with TreatUncertainAsBad = False.",
-                r => r.Aggregate == "Interpolative" && r.TreatUncertainAsBad,
-                (r, e) => e.CopyFrom(r.BranchOf("Interpolative", false))),
             new Rule(
                 "TA2-TOTAL2-GOOD-DATA-ONLY",
                 "5.4.3.7, 5.4.3.9, Tables 55, 57: TimeAverage2 and Total2 leave the non-Good data out; an Uncertain " +
@@ -787,87 +766,6 @@ namespace Opc.Ua.Server.Tests.Part13
         }
 
         /// <summary>
-        /// The Interpolated Bounding Value (3.1.8) from the non-Bad raw values (Mantis 11462), or
-        /// null before the start of data. After the end of data it is extrapolated: sloped from the
-        /// last two non-Bad values with UseSlopedExtrapolation, else stepped.
-        /// </summary>
-        private static double? InterpolatedBound(Row row, double time)
-        {
-            Point[] sources = InterpolatedBoundSources(row, time);
-
-            if (sources == null)
-            {
-                return null;
-            }
-
-            if (sources.Length == 1)
-            {
-                return sources[0].Number;
-            }
-
-            Point first = sources[0];
-            Point second = sources[1];
-            return first.Number + ((second.Number - first.Number) * (time - first.T) / (second.T - first.T));
-        }
-
-        /// <summary>True if the Interpolated Bounding Value at the time uses an Uncertain raw value.</summary>
-        private static bool InterpolatedBoundUsesUncertain(Row row, double time)
-        {
-            Point[] sources = InterpolatedBoundSources(row, time);
-            return sources != null && sources.Any(p => p.IsUncertain);
-        }
-
-        /// <summary>
-        /// The non-Bad raw values an Interpolated Bounding Value is calculated from (3.1.8): the
-        /// value at the time, the values before and after it, or after the end of data the last
-        /// value (stepped) or the last two values (sloped extrapolation). Null before the start of data.
-        /// </summary>
-        private static Point[] InterpolatedBoundSources(Row row, double time)
-        {
-            Point exact = row.Real.FirstOrDefault(p => p.T == time && !p.IsBad);
-
-            if (exact != null)
-            {
-                return [exact];
-            }
-
-            Point before = row.Real.LastOrDefault(p => p.T < time && !p.IsBad);
-            Point after = row.Real.FirstOrDefault(p => p.T > time && !p.IsBad);
-
-            if (before == null)
-            {
-                return null;
-            }
-
-            if (after != null)
-            {
-                return [before, after];
-            }
-
-            Point second = row.Real.LastOrDefault(p => p.T < before.T && !p.IsBad);
-            return row.UseSlopedExtrapolation && second != null ? [second, before] : [before];
-        }
-
-        /// <summary>
-        /// The area under the sloped line from the start bound through the Good raw values inside the
-        /// interval to the end bound (TimeAverage and Total with TreatUncertainAsBad = True).
-        /// </summary>
-        private static double SlopedArea(Row row)
-        {
-            var points = new List<(double T, double Value)> { (row.Early, InterpolatedBound(row, row.Early).Value) };
-            points.AddRange(row.Real.Where(p => p.T > row.Early && p.T < row.Late && p.IsGood).Select(p => (p.T, p.Number)));
-            points.Add((row.Late, InterpolatedBound(row, row.Late).Value));
-            double area = 0;
-
-            for (int ii = 0; ii < points.Count - 1; ii++)
-            {
-                area += (points[ii].Value + points[ii + 1].Value) * (points[ii + 1].T - points[ii].T) / 2;
-            }
-
-            return area;
-        }
-
-        /// <summary>
         /// TimeAverage2/Total2 over the usable data (5.4.3.7): the Simple Bounding Values and the raw
         /// values strictly inside the interval are the points; a region counts if it starts at a usable
         /// point (Good, or Uncertain with TreatUncertainAsBad = False: 5.4.3.2.1, Mantis 6187, 6190),
@@ -987,11 +885,17 @@ namespace Opc.Ua.Server.Tests.Part13
 
         #region Part 13 helpers
         /// <summary>
-        /// The Simple Bounding Value (3.1.9) as GetSimpleBound calculates it, from the non-Bad raw
-        /// values: TreatUncertainAsBad does not apply to bounds (WG answer to Mantis 11462).
+        /// The Simple Bounding Value (3.1.9) as GetSimpleBound calculates it: the raw value before
+        /// or after the timestamp is used if it is not Bad, and with TreatUncertainAsBad = True not
+        /// Uncertain (3.1.7). WorstQuality2 ignores TreatUncertainAsBad (5.4.3.36).
         /// </summary>
-        private static Bound SimpleBound(Row row, double time, bool roundToSourceType = true)
+        private static Bound SimpleBound(Row row, double time, bool roundToSourceType = true, bool ignoreTreatUncertainAsBad = false)
         {
+            bool Usable(Point point)
+            {
+                return !point.IsBad && (point.IsGood || ignoreTreatUncertainAsBad || !row.TreatUncertainAsBad);
+            }
+
             Point exact = row.Real.FirstOrDefault(p => p.T == time);
 
             if (exact != null)
@@ -1002,7 +906,7 @@ namespace Opc.Ua.Server.Tests.Part13
             Point before = row.Real.LastOrDefault(p => p.T < time);
             Point after = row.Real.FirstOrDefault(p => p.T > time);
 
-            if (before == null || before.IsBad)
+            if (before == null || !Usable(before))
             {
                 return Bound.NoData;
             }
@@ -1011,7 +915,7 @@ namespace Opc.Ua.Server.Tests.Part13
 
             if (!row.IsStepped)
             {
-                if (after != null && !after.IsBad)
+                if (after != null && Usable(after))
                 {
                     double value = before.Number + ((after.Number - before.Number) * (time - before.T) / (after.T - before.T));
 

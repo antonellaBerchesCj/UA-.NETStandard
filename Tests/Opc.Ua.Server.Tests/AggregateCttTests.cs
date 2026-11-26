@@ -630,25 +630,28 @@ namespace Opc.Ua.Server.Tests
 
         #region Bounding values (Part 13 §3.1.8, §3.1.9)
         /// <summary>
-        /// TreatUncertainAsBad does not apply to bounding values (WG answer to Mantis 11462): an
-        /// Uncertain raw value is used and makes the bound Uncertain_DataSubNormal (Part 13 §3.1.8,
-        /// §3.1.9). Raw data: Good 0 (0 s), Uncertain 10 (10 s), Good 40 (20 s), Good 50 (30 s);
-        /// interval [5 s, 15 s). Whatever TreatUncertainAsBad is, the start bound lies between 0 and
-        /// 10 -> 5 and the end bound between 10 and 40 -> 25, both Uncertain_DataSubNormal;
-        /// DeltaBounds 20 (Table 78).
+        /// TreatUncertainAsBad decides whether an Uncertain raw value can form a bounding value
+        /// (Part 13 §3.1.7, §3.1.8, §3.1.9). Raw data: Good 0 (0 s), Uncertain 10 (10 s), Good 40
+        /// (20 s), Good 50 (30 s); interval [5 s, 15 s). TreatUncertainAsBad = False: the Uncertain
+        /// value is used, the start bound lies between 0 and 10 -> 5 and the end bound between 10
+        /// and 40 -> 25, both Uncertain_DataSubNormal; DeltaBounds 20 (Table 78).
+        /// TreatUncertainAsBad = True: the Uncertain value is Bad. The start bound is stepped from 0
+        /// (Uncertain_DataSubNormal), the end bound and DeltaBounds are Bad_NoData, and the
+        /// Interpolated Bounding Value lies between 0 and 40 -> 10 (Uncertain_DataSubNormal).
         /// </summary>
-        [TestCase("StartBound", false, 5.0)]
-        [TestCase("EndBound", false, 25.0)]
-        [TestCase("DeltaBounds", false, 20.0)]
-        [TestCase("Interpolative", false, 5.0)]
-        [TestCase("StartBound", true, 5.0)]
-        [TestCase("EndBound", true, 25.0)]
-        [TestCase("DeltaBounds", true, 20.0)]
-        [TestCase("Interpolative", true, 5.0)]
-        public void TreatUncertainAsBadDoesNotApplyToAnUncertainNeighbourOfTheBound(
+        [TestCase("StartBound", false, 5.0, StatusCodes.UncertainDataSubNormal)]
+        [TestCase("EndBound", false, 25.0, StatusCodes.UncertainDataSubNormal)]
+        [TestCase("DeltaBounds", false, 20.0, StatusCodes.UncertainDataSubNormal)]
+        [TestCase("Interpolative", false, 5.0, StatusCodes.UncertainDataSubNormal)]
+        [TestCase("StartBound", true, 0.0, StatusCodes.UncertainDataSubNormal)]
+        [TestCase("EndBound", true, double.NaN, StatusCodes.BadNoData)]
+        [TestCase("DeltaBounds", true, double.NaN, StatusCodes.BadNoData)]
+        [TestCase("Interpolative", true, 10.0, StatusCodes.UncertainDataSubNormal)]
+        public void TreatUncertainAsBadDecidesIfAnUncertainNeighbourFormsTheBound(
             string aggregateName,
             bool treatUncertainAsBad,
-            double expected)
+            double expected,
+            uint expectedStatus)
         {
             List<DataValue> rawValues = new List<DataValue> {
                 CreateValue(0, StatusCodes.Good, 0),
@@ -666,8 +669,16 @@ namespace Opc.Ua.Server.Tests
                 CreateConfiguration(treatUncertainAsBad));
 
             Assert.That(results.Count, Is.EqualTo(1));
-            Assert.That(ToDouble(results[0]), Is.EqualTo(expected).Within(0.000001));
-            Assert.That(results[0].StatusCode.CodeBits, Is.EqualTo(StatusCodes.UncertainDataSubNormal));
+            Assert.That(results[0].StatusCode.CodeBits, Is.EqualTo(expectedStatus));
+
+            if (double.IsNaN(expected))
+            {
+                Assert.That(results[0].Value, Is.Null);
+            }
+            else
+            {
+                Assert.That(ToDouble(results[0]), Is.EqualTo(expected).Within(0.000001));
+            }
         }
         #endregion
 

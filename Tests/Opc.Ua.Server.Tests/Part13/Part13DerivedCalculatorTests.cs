@@ -70,8 +70,8 @@ namespace Opc.Ua.Server.Tests.Part13
         /// <summary>
         /// Bounds: 1.5.378 applied TreatUncertainAsBad to them, so the protected GetSimpleBound of a
         /// custom calculator is Bad_NoData next to an Uncertain value with TreatUncertainAsBad = True.
-        /// The standard StartBound uses the Uncertain value (Mantis 11462; Part 13 §3.1.9): sloped
-        /// 20 @5 s to 30 @15 s gives 25 at 10 s, Uncertain_DataSubNormal.
+        /// The standard StartBound gives the same: TreatUncertainAsBad decides whether an Uncertain
+        /// raw value can form the bound (Part 13 §3.1.7, §3.1.9).
         /// </summary>
         [Test]
         public void DerivedCalculatorKeepsThe1_5_378SimpleBound()
@@ -86,8 +86,7 @@ namespace Opc.Ua.Server.Tests.Part13
             Assert.That(derived.StatusCode.CodeBits, Is.EqualTo(StatusCodes.BadNoData), "custom calculator (1.5.378)");
 
             DataValue standard = RunStandard(ObjectIds.AggregateFunction_StartBound, raw, At(10), At(20), Config(true))[0];
-            Assert.That(standard.StatusCode.CodeBits, Is.EqualTo(StatusCodes.UncertainDataSubNormal), "standard StartBound (Part 13)");
-            Assert.That(Convert.ToDouble(standard.Value), Is.EqualTo(25.0).Within(1e-9), "standard StartBound (Part 13)");
+            Assert.That(standard.StatusCode.CodeBits, Is.EqualTo(StatusCodes.BadNoData), "standard StartBound (Part 13)");
         }
 
         /// <summary>

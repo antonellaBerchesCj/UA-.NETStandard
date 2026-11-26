@@ -82,6 +82,7 @@ namespace Opc.Ua.Server
             m_stepped = stepped;
             m_validDataTypes = AggregateManager.GetValidDataTypes(aggregateId);
             m_numericOnly = m_validDataTypes == AggregateManager.AggregateDataTypes.Numeric;
+            m_ignoresTreatUncertainAsBad = aggregateId == ObjectIds.AggregateFunction_WorstQuality2;
             m_valueInputs = GetValueInputs(aggregateId);
             m_outsideInputs = GetOutsideInputs(aggregateId);
 
@@ -774,17 +775,26 @@ namespace Opc.Ua.Server
         }
 
         /// <summary>
-        /// Checks if a raw value can form a bounding value, or if a calculated bounding value can be
-        /// used: it is not Bad. Bounding values are built from non-Bad raw values and
-        /// TreatUncertainAsBad does not apply to them (Part 13 §3.1.8, §3.1.9; WG answer to Mantis
-        /// 11462). An Uncertain raw value makes the bound Uncertain_DataSubNormal, and an Uncertain
-        /// bound is returned as it is (Tables 76–78).
+        /// Checks if a calculated bounding value can be used: it is not Bad. An Uncertain bound is
+        /// returned as it is (Tables 76–78). Which raw values form a bound decides IsBoundRawValue.
         /// </summary>
         /// <param name="value">The value to test.</param>
         /// <returns>True if the value is not Bad.</returns>
         private protected static bool IsBoundCandidate(DataValue value)
         {
             return value != null && !StatusCode.IsBad(value.StatusCode);
+        }
+
+        /// <summary>
+        /// Checks if a raw value can form a bounding value (Part 13 §3.1.8, §3.1.9): it is not Bad,
+        /// and with TreatUncertainAsBad = True not Uncertain, because in all cases the flag
+        /// determines whether Uncertain values are Bad or non-Bad (§3.1.7), as in 1.5.378 and
+        /// Annex A. Mantis 11462 on this question is open. WorstQuality2 ignores
+        /// TreatUncertainAsBad (§5.4.3.36), so its start bound uses every non-Bad raw value.
+        /// </summary>
+        private bool IsBoundRawValue(DataValue value)
+        {
+            return m_ignoresTreatUncertainAsBad ? IsBoundCandidate(value) : IsGood(value);
         }
 
         /// <summary>
@@ -981,8 +991,9 @@ namespace Opc.Ua.Server
                 slice.Begin = null;
             }
 
-            // initialize slice from value list. The early and late bounds are the nearest non-Bad raw
-            // values: TreatUncertainAsBad does not apply to bounds (Mantis 11462).
+            // initialize slice from value list. The early and late bounds are the nearest raw values
+            // that can form a bound: not Bad, and with TreatUncertainAsBad = True not Uncertain
+            // (§3.1.7).
             for (LinkedListNode<DataValue> ii = start; ii != null; ii = ii.Next)
             {
                 if (TimeFlowsBackward)
@@ -990,7 +1001,7 @@ namespace Opc.Ua.Server
                     // check if before the beginning of the slice.
                     if (CompareTimestamps(slice.StartTime, ii) >= 0)
                     {
-                        if (IsBoundCandidate(ii.Value))
+                        if (IsBoundRawValue(ii.Value))
                         {
                             slice.SecondEarlyBound = slice.EarlyBound;
                             slice.EarlyBound = ii;
@@ -1002,7 +1013,7 @@ namespace Opc.Ua.Server
                     // check if after the end if the slice.
                     if (CompareTimestamps(slice.EndTime, ii) < 0)
                     {
-                        if (IsBoundCandidate(ii.Value))
+                        if (IsBoundRawValue(ii.Value))
                         {
                             slice.LateBound = ii;
                             break;
@@ -1026,7 +1037,7 @@ namespace Opc.Ua.Server
                     // check if before the beginning of the slice.
                     if (CompareTimestamps(slice.StartTime, ii) > 0)
                     {
-                        if (IsBoundCandidate(ii.Value))
+                        if (IsBoundRawValue(ii.Value))
                         {
                             slice.SecondEarlyBound = slice.EarlyBound;
                             slice.EarlyBound = ii;
@@ -1039,7 +1050,7 @@ namespace Opc.Ua.Server
                     // check if after the end if the slice.
                     if (CompareTimestamps(slice.EndTime, ii) < 0)
                     {
-                        if (IsBoundCandidate(ii.Value))
+                        if (IsBoundRawValue(ii.Value))
                         {
                             slice.LateBound = ii;
                             slice.LastProcessedValue = ii;
@@ -1479,10 +1490,12 @@ namespace Opc.Ua.Server
         /// <summary>
         /// True if the raw values a bound at the timestamp is calculated from have a supported data
         /// type: the raw value at the timestamp, or else the value before it and (sloped) the value
-        /// after it. Interpolated bounds skip Bad values (§3.1.8); Simple Bounding Values use the
-        /// nearest raw values (§3.1.9). Without a value before the timestamp, or with a Bad one for a
-        /// Simple Bounding Value, the bound is Bad_NoData (§3.1.8, §3.1.9): the value after it is not
-        /// read, so it cannot make the interval invalid.
+        /// after it. Interpolated bounds skip the values that cannot form a bound (Bad, and with
+        /// TreatUncertainAsBad = True Uncertain, §3.1.7, §3.1.8); Simple Bounding Values use the
+        /// nearest raw values (§3.1.9). Without a value before the timestamp, or with one that cannot
+        /// form a Simple Bounding Value, the bound is Bad_NoData (§3.1.8, §3.1.9): the value after it
+        /// is not read, so it cannot make the interval invalid; nor is a value after it that cannot
+        /// form the bound (stepped interpolation is used).
         /// </summary>
         private bool BoundSourcesAreValid(DateTime timestamp, bool interpolated)
         {
@@ -1511,7 +1524,7 @@ namespace Opc.Ua.Server
 
                 if (comparison > 0)
                 {
-                    if (!interpolated || StatusCode.IsNotBad(ii.Value.StatusCode))
+                    if (!interpolated || IsBoundRawValue(ii.Value))
                     {
                         before = ii.Value;
                     }
@@ -1519,21 +1532,21 @@ namespace Opc.Ua.Server
                     continue;
                 }
 
-                if (!interpolated || StatusCode.IsNotBad(ii.Value.StatusCode))
+                if (!interpolated || IsBoundRawValue(ii.Value))
                 {
                     after = ii.Value;
                     break;
                 }
             }
 
-            // no value before the timestamp, or a Bad one (Simple Bounding Values): the bound is
-            // Bad_NoData and nothing is read.
-            if (before == null || StatusCode.IsBad(before.StatusCode))
+            // no value before the timestamp, or one that cannot form the bound (Simple Bounding
+            // Values): the bound is Bad_NoData and nothing is read.
+            if (before == null || !IsBoundRawValue(before))
             {
                 return true;
             }
 
-            return IsValidDataType(before) && (Stepped || IsValidDataType(after));
+            return IsValidDataType(before) && (Stepped || !IsBoundRawValue(after) || IsValidDataType(after));
         }
 
         /// <summary>
@@ -1597,8 +1610,8 @@ namespace Opc.Ua.Server
         /// </summary>
         private DataValue InterpolatePart13(DateTime timestamp, TimeSlice reference)
         {
-            // a Bad raw value on the timestamp is skipped (Part 13 Table 52); an Uncertain one is
-            // the bound, since TreatUncertainAsBad does not apply to bounds (Mantis 11462).
+            // a Bad raw value on the timestamp is skipped (Part 13 Table 52); a non-Bad one is
+            // returned as it is, as in 1.5.378.
             bool skippedValueAtTimestamp = false;
 
             for (LinkedListNode<DataValue> ii = m_values.First; ii != null; ii = ii.Next)
@@ -1626,7 +1639,7 @@ namespace Opc.Ua.Server
             UpdateSlice(slice);
 
             // check for value at the timestamp.
-            if (slice.Begin != null && IsBoundCandidate(slice.Begin.Value))
+            if (slice.Begin != null && IsBoundRawValue(slice.Begin.Value))
             {
                 return slice.Begin.Value;
             }
@@ -2180,10 +2193,11 @@ namespace Opc.Ua.Server
                 startBound = ii;
             }
 
-            // check if no data found or if start bound is bad. Part 13 §3.1.9: only a Bad raw
-            // value before the timestamp gives Bad_NoData, an Uncertain one gives an Uncertain
-            // bound; TreatUncertainAsBad does not apply to bounds (Mantis 11462).
-            if (startBound == null || !IsBoundCandidate(startBound.Value))
+            // check if no data found or if start bound is bad. Part 13 §3.1.9: a Bad raw value
+            // before the timestamp gives Bad_NoData, and so does an Uncertain one with
+            // TreatUncertainAsBad = True (§3.1.7); otherwise an Uncertain one gives an Uncertain
+            // bound.
+            if (startBound == null || !IsBoundRawValue(startBound.Value))
             {
                 return GetNoDataValue(timestamp);
             }
@@ -2197,7 +2211,7 @@ namespace Opc.Ua.Server
                 if (endBound != null)
                 {
                     // do sloped interpolation if two good bounds exist.
-                    if (IsBoundCandidate(endBound.Value))
+                    if (IsBoundRawValue(endBound.Value))
                     {
                         return SlopedInterpolate(timestamp, startBound.Value, endBound.Value, useOriginalType);
                     }
@@ -3099,6 +3113,7 @@ namespace Opc.Ua.Server
         private DateTime m_legacyStartOfData;
         private DateTime m_legacyEndOfData;
         private readonly bool m_numericOnly;
+        private readonly bool m_ignoresTreatUncertainAsBad;
         private readonly AggregateManager.AggregateDataTypes m_validDataTypes;
         private readonly ValueInputs m_valueInputs;
         private readonly OutsideInputs m_outsideInputs;

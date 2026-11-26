@@ -264,7 +264,7 @@ namespace Opc.Ua.Server
             List<DataValue> values = GetValues(slice);
 
             // Part 13 §5.4.3.36: WorstQuality2 includes the start bound only and ignores
-            // TreatUncertainAsBad (which never applies to bounds, Mantis 11462). §5.4.2.2: a
+            // TreatUncertainAsBad, also for the raw values its start bound is formed from. §5.4.2.2: a
             // backward interval is calculated like the forward interval covering the same time
             // range, so the start bound is always taken at the early time of the slice and the
             // values (always chronological) keep their order.

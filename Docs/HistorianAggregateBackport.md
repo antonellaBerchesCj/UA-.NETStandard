@@ -145,17 +145,20 @@ Changes a client can see:
   derived"): Delta reads only its first and last Good values, Average, StandardDeviation and
   Variance only the Good values, and with TreatUncertainAsBad = True no aggregate reads an Uncertain
   value inside the interval. The raw values the bounds are calculated from are always read, except
-  where the bound is Bad_NoData because no value (or, for a Simple Bounding Value, a Bad value)
-  precedes it (§3.1.8, §3.1.9): then the value after it is not read, so an interval before the data
-  is Bad_NoData for every aggregate, whatever the data type. The intervals are checked only after a
+  where the bound is Bad_NoData because no value (or, for a Simple Bounding Value, a value that
+  cannot form it: Bad, or Uncertain with TreatUncertainAsBad = True) precedes it (§3.1.8, §3.1.9):
+  then the value after it is not read, so an interval before the data is Bad_NoData for every
+  aggregate, whatever the data type. The intervals are checked only after a
   non-Bad value of an unsupported data type has been queued, so data of supported types costs no
   extra work per interval.
-- TreatUncertainAsBad does not apply to bounding values (WG answer to Mantis 11462): bounds are
-  built from the non-Bad raw values, and an Uncertain raw value makes the bound
-  Uncertain_DataSubNormal (§3.1.8, §3.1.9). 1.5.378 applied TreatUncertainAsBad = True to the bounds
-  (§3.1.7), so Interpolative, StartBound, EndBound, DeltaBounds, TimeAverage, Total and the bounds of
-  the other time-based aggregates change next to an Uncertain value. An Uncertain StartBound or
-  EndBound is returned with its status (Tables 76, 77).
+- Bounding values apply TreatUncertainAsBad, as 1.5.378 and Annex A do: "In all cases the
+  TreatUncertainAsBad (see 4.2.1.2) flag is used to determine whether Uncertain values are Bad or
+  non-Bad" (§3.1.7). With True an Uncertain raw value is skipped for an Interpolated Bounding Value
+  (§3.1.8), and as the value before a Simple Bounding Value it gives Bad_NoData (§3.1.9); with
+  False it is used and makes the bound Uncertain_DataSubNormal. A non-Bad raw value exactly on the
+  timestamp is returned as it is, as in 1.5.378. An Uncertain StartBound or EndBound is returned
+  with its status (Tables 76, 77). WorstQuality2 ignores TreatUncertainAsBad (§5.4.3.36), also for
+  the raw value its start bound is formed from. Mantis 11462 on this point is open.
 - Interpolative on a Stepped variable is Uncertain_DataSubNormal when a Bad raw value lies exactly
   on the interval start: the Bad value is skipped to calculate the Interpolated Bounding Value
   (§3.1.8; Table 52: "Uncertain if Bad values skipped"). 1.5.378 returned Good there, although it
@@ -171,15 +174,22 @@ Changes a client can see:
   interpolated with a sloped line (§3.1.5). A Bad value does not count: its value is not used
   (§3.1.7). The calculator only sees the values; the Stepped of the variable is the one the host
   passes, from the HA Configuration.
-- Average, Delta, StandardDeviation and Variance use Good raw values only; Minimum, Maximum and
-  their ActualTime variants report an Uncertain value beyond the Good result as
-  Uncertain_DataSubNormal with the Calculated bit (Tables 58-62).
-- DurationGood/DurationBad use the status of each data point (§5.4.3.31-34); WorstQuality2 ignores
-  TreatUncertainAsBad (§5.4.3.36).
+- Average, Delta, StandardDeviation and Variance use Good raw values only. Minimum, Maximum, Range
+  and the ActualTime variants are Uncertain_DataSubNormal when the interval holds a Bad value (with
+  TreatUncertainAsBad = True also an Uncertain one) or an Uncertain value beyond the Good result
+  (Tables 58-62), and then carry the Calculated bit. The ActualTime variants are Raw otherwise
+  (Tables 60, 61: Calculated is set only when non-Good values made the status
+  Uncertain_DataSubNormal); Annex A keeps the Raw bit there (Mantis 11427).
+- DurationGood/DurationBad use the status of each data point (§5.4.3.31-34), and the first region
+  has the status of the data point at or before the start of the interval (explicit in
+  §5.4.3.31-34). That an Uncertain region counts for neither, and that TreatUncertainAsBad = True
+  does not make it Bad for DurationBad and PercentBad, follows the answer in Mantis 11425 (open),
+  not explicit Part 13 text; Annex A counts it as Bad. WorstQuality2 ignores TreatUncertainAsBad
+  (§5.4.3.36).
 - With TreatUncertainAsBad = True Uncertain data counts as Bad in the StatusCode calculation
   (§4.2.1.2, §5.4.3.2.1); with PercentDataGood = 100 - PercentDataBad a result is never Bad, and
   invalid PercentDataGood/PercentDataBad settings give Bad_AggregateInvalidInputs (§4.2.1.2).
-- The Partial bit is also correct for backward reads and for a shortened last interval (§5.3.3.2):
+- The Partial bit is also set for backward reads and for a shortened last interval (§5.3.3.2):
   the "rest" of a range the ProcessingInterval does not divide evenly, when data exists beyond the
   end time. A ProcessingInterval of at least the range gives one interval [Start, End), as 0 does
   (Table 49), and that interval is not Partial for this reason.
@@ -194,6 +204,10 @@ Changes a client can see:
   the interval", Table 72) is chosen the same way: with True the last Good value before the
   interval. The count therefore does not depend on where the interval boundaries fall, as in Annex
   A Historian2 to 4.
+- NumberOfTransitions sets the Calculated bit also on a Bad result (Table 72: Calculated "Set
+  Always"); Annex A omits it there (Historian1, 12:00:32). Average, Range2, TimeAverage2 and Total2
+  keep the Calculated bit when PercentDataBad makes the result Bad, and Minimum2 and Maximum2 keep
+  the bits of their value; Average without a Good value is Bad_NoData, without the bit.
 - At the end of data the region that starts at the last raw value lasts 1 ms, one unit of the
   time resolution (§5.4.2.4), as in 1.5.378 and Annex A (Mantis 5049). This applies to
   DurationGood, DurationBad, PercentGood, PercentBad, DurationInState, TimeAverage2 and Total2.

@@ -164,9 +164,6 @@ namespace Opc.Ua.Server.Tests.Part13
         private const string R_A13_ANNOTATIONCOUNT =
             "AnnotationCount \"returns a count of all Annotations in the interval\" (5.4.3.20). Only Historian1 has Annotations, in the Notes of its raw values: two at 12:00:40, one at 12:00:50 and one at 12:01:10. So the Historian1 intervals starting at 12:00:32, 12:00:48 and 12:01:04 count 2, 1 and 1, and every other interval within the data is 0 (Good, Calculated; Table 68). Annex A counts the raw values instead; the WG agreed that these rows are wrong and will correct the CSV (Mantis 11500).";
 
-        private const string R_M11462_BOUND_UNCERTAIN =
-            "TreatUncertainAsBad does not apply to bounding values: they are calculated only as 3.1.7 to 3.1.9 describe, from the non-Bad raw values around the timestamp (WG answer to Mantis 11462, ~0025840). An Uncertain raw value can be used and makes the bound Uncertain_DataSubNormal. Historian2/3 (TreatUncertainAsBad = True): the Uncertain value 70 at 12:01:17 is used, so the bound at 12:01:15 is 66 (sloped 60 -> 70) and the bound at 12:01:20 is 70 (sloped 70 -> 70, or stepped 70). TimeAverage and Total use these bounds (Total is always sloped, 5.4.3.8). Annex A applies TreatUncertainAsBad to the bounds, as the note in 3.1.7 says; the reporter's follow-up on that sentence is open in 11462.";
-
         /// <summary>
         /// All deviations. Each entry quotes the normative sentence it relies on. The rows were
         /// found with an implementation of the normative text that is independent of the stack and
@@ -560,19 +557,19 @@ namespace Opc.Ua.Server.Tests.Part13
                 Clause = "OPC 10000-13 5.4.3.8, Table 56", Reason = R_A13_TOTAL_SLOPED
             },
             new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Total", DataSet = "Historian3", RowTime = "12:01:10.000", ValueText = "308", StatusText = "UncertainDataSubNormal, Calculated",
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.8, Table 56", Reason = R_M11462_BOUND_UNCERTAIN + " " + R_A13_TOTAL_SLOPED
+                Id = "A13-TOTAL-SLOPED", Kind = Part13DeviationKind.AnnexAContradictsNormativeText, Mantis = "",
+                Aggregate = "Total", DataSet = "Historian3", RowTime = "12:01:10.000", ValueText = "303.091", StatusText = "UncertainDataSubNormal, Calculated",
+                Clause = "OPC 10000-13 5.4.3.8, Table 56", Reason = R_A13_TOTAL_SLOPED
             },
             new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Total", DataSet = "Historian3", RowTime = "12:01:15.000", ValueText = "340", StatusText = "UncertainDataSubNormal, Calculated",
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.8, Table 56", Reason = R_M11462_BOUND_UNCERTAIN + " " + R_A13_TOTAL_SLOPED
+                Id = "A13-TOTAL-SLOPED", Kind = Part13DeviationKind.AnnexAContradictsNormativeText, Mantis = "",
+                Aggregate = "Total", DataSet = "Historian3", RowTime = "12:01:15.000", ValueText = "325", StatusText = "UncertainDataSubNormal, Calculated",
+                Clause = "OPC 10000-13 5.4.3.8, Table 56", Reason = R_A13_TOTAL_SLOPED
             },
             new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Total", DataSet = "Historian3", RowTime = "12:01:20.000", ValueText = "356.667", StatusText = "UncertainDataSubNormal, Calculated",
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.8, Table 56", Reason = R_M11462_BOUND_UNCERTAIN + " " + R_A13_TOTAL_SLOPED
+                Id = "A13-TOTAL-SLOPED", Kind = Part13DeviationKind.AnnexAContradictsNormativeText, Mantis = "",
+                Aggregate = "Total", DataSet = "Historian3", RowTime = "12:01:20.000", ValueText = "352.576", StatusText = "UncertainDataSubNormal, Calculated",
+                Clause = "OPC 10000-13 5.4.3.8, Table 56", Reason = R_A13_TOTAL_SLOPED
             },
             new Part13Deviation {
                 Id = "A13-TOTAL-SLOPED", Kind = Part13DeviationKind.AnnexAContradictsNormativeText, Mantis = "",
@@ -643,96 +640,6 @@ namespace Opc.Ua.Server.Tests.Part13
                 Id = "A13-ACTUALTIME-CALCULATED", Kind = Part13DeviationKind.AnnexAContradictsNormativeText, Mantis = "11427",
                 Aggregate = "MaximumActualTime", DataSet = "Historian3", RowTime = "12:01:12.000", ValueText = null, StatusText = "UncertainDataSubNormal, Calculated",
                 Clause = "OPC 10000-13 Tables 60, 61", Reason = R_A13_ACTUALTIME_CALCULATED
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Interpolative", DataSet = "Historian2", RowTime = "12:01:15.000", ValueText = "66", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, Table 52", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Interpolative", DataSet = "Historian2", RowTime = "12:01:20.000", ValueText = "70", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, Table 52", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Interpolative", DataSet = "Historian3", RowTime = "12:01:20.000", ValueText = "70", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, Table 52", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "TimeAverage", DataSet = "Historian2", RowTime = "12:01:10.000", ValueText = "61.6", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.6", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "TimeAverage", DataSet = "Historian2", RowTime = "12:01:15.000", ValueText = "68", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.6", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "TimeAverage", DataSet = "Historian2", RowTime = "12:01:20.000", ValueText = "71.333", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.6", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "TimeAverage", DataSet = "Historian3", RowTime = "12:01:10.000", ValueText = "61.6", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.6", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "TimeAverage", DataSet = "Historian3", RowTime = "12:01:15.000", ValueText = "68", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.6", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "TimeAverage", DataSet = "Historian3", RowTime = "12:01:20.000", ValueText = "71.333", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.6", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Total", DataSet = "Historian2", RowTime = "12:01:10.000", ValueText = "308", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.8", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Total", DataSet = "Historian2", RowTime = "12:01:15.000", ValueText = "340", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.8", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "Total", DataSet = "Historian2", RowTime = "12:01:20.000", ValueText = "356.667", StatusText = null,
-                Clause = "OPC 10000-13 3.1.8, 5.4.3.8", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "StartBound", DataSet = "Historian2", RowTime = "12:01:20.000", ValueText = "70", StatusText = "UncertainDataSubNormal, Interpolated, Partial",
-                Clause = "OPC 10000-13 3.1.9, 5.4.3.28, Table 76", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "StartBound", DataSet = "Historian3", RowTime = "12:01:20.000", ValueText = "70", StatusText = "UncertainDataSubNormal, Interpolated, Partial",
-                Clause = "OPC 10000-13 3.1.9, 5.4.3.28, Table 76", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "EndBound", DataSet = "Historian2", RowTime = "12:01:04.000", ValueText = "70", StatusText = "UncertainDataSubNormal, Calculated",
-                Clause = "OPC 10000-13 3.1.9, 5.4.3.29, Table 77", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "EndBound", DataSet = "Historian3", RowTime = "12:01:04.000", ValueText = "70", StatusText = "UncertainDataSubNormal, Calculated",
-                Clause = "OPC 10000-13 3.1.9, 5.4.3.29, Table 77", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "DeltaBounds", DataSet = "Historian2", RowTime = "12:01:04.000", ValueText = "14", StatusText = "UncertainDataSubNormal, Calculated",
-                Clause = "OPC 10000-13 3.1.9, 5.4.3.30, Table 78", Reason = R_M11462_BOUND_UNCERTAIN
-            },
-            new Part13Deviation {
-                Id = "M11462-BOUND-UNCERTAIN", Kind = Part13DeviationKind.SpecificationAmbiguous, Mantis = "11462",
-                Aggregate = "DeltaBounds", DataSet = "Historian3", RowTime = "12:01:04.000", ValueText = "20", StatusText = "UncertainDataSubNormal, Calculated",
-                Clause = "OPC 10000-13 3.1.9, 5.4.3.30, Table 78", Reason = R_M11462_BOUND_UNCERTAIN
             },
             new Part13Deviation {
                 Id = "A13-ANNOTATIONCOUNT", Kind = Part13DeviationKind.AnnexAContradictsNormativeText, Mantis = "11500",

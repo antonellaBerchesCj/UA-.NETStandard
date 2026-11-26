@@ -2,9 +2,9 @@
 
 Tests the server's aggregate calculators against OPC 10000-13 v1.05.07, independent of the CTT.
 Where Part 13 is clear the tests follow the text; where it leaves a point open the 1.5.378
-behaviour is kept and the test says so. Bounding values follow the WG answer to Mantis 11462:
-TreatUncertainAsBad does not apply to them, so an Uncertain raw value is used and makes the bound
-Uncertain_DataSubNormal.
+behaviour is kept and the test says so. Bounding values follow 3.1.7, as 1.5.378 and Annex A do:
+TreatUncertainAsBad decides whether an Uncertain raw value can form a bound (with False it is used
+and makes the bound Uncertain_DataSubNormal); WorstQuality2 ignores it (5.4.3.36).
 
 - `AggregateExamples.csv`: the official Annex A examples (Annex A.1.1), from
   OPCFoundation/UA-Nodeset tag `UA-1.05.07-2026-04-15`, `Schema/AggregateExamples.csv`
@@ -16,8 +16,8 @@ Uncertain_DataSubNormal.
   StatusCode, aggregate bits (Raw/Calculated/Interpolated, Partial, MultipleValues) and timestamp.
 - `Part13Deviations.cs`: Annex A is informative. Rows that contradict an explicit normative clause
   (Kind `AnnexAContradictsNormativeText`) or sit on a clause Part 13 leaves open (Kind
-  `SpecificationAmbiguous`: the reading the server implements, the 1.5.378 behaviour or, for
-  bounds, the WG answer to Mantis 11462) are replaced by the normative expectation.
+  `SpecificationAmbiguous`: the reading the server implements or the 1.5.378 behaviour) are
+  replaced by the normative expectation.
   Every entry names the clause and the reason; related Mantis ids are given.
 - `Part13AnnexATests.cs`: one test per Annex A table (`AnnexA.<Aggregate>.<DataSet>`) and
   `WriteAnnexAComparisonReport`, which writes `Part13-AnnexA-report.csv` and

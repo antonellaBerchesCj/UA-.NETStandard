@@ -384,8 +384,8 @@ namespace Opc.Ua.Server
             value = ConvertToSourceType(value, slice);
 
             // Part 13 Tables 76/77: a Bad bound is Bad_NoData and an Uncertain bound keeps its status
-            // ("Bound Uncertain: Same as bound"). TreatUncertainAsBad does not apply to bounds
-            // (Mantis 11462).
+            // ("Bound Uncertain: Same as bound"). TreatUncertainAsBad has already decided which raw
+            // values form the bound (§3.1.7).
             if (!IsBoundCandidate(value))
             {
                 value.StatusCode = StatusCodes.BadNoData;
@@ -546,7 +546,8 @@ namespace Opc.Ua.Server
             DataValue end = GetSimpleBound(slice.EndTime, slice, useOriginalType: false);
 
             // Table 78: a Bad bound gives Bad_NoData and an Uncertain bound makes the result
-            // Uncertain_DataSubNormal. TreatUncertainAsBad does not apply to bounds (Mantis 11462).
+            // Uncertain_DataSubNormal. TreatUncertainAsBad has already decided which raw values form
+            // the bounds (§3.1.7).
             if (!IsBoundCandidate(start) || !IsBoundCandidate(end))
             {
                 return GetNoDataValue(slice);
