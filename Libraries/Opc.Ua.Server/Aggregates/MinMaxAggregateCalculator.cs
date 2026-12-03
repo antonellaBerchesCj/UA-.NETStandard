@@ -482,6 +482,13 @@ namespace Opc.Ua.Server
                     value.StatusCode = StatusCodes.BadNoData;
                     value.StatusCode = value.StatusCode.SetAggregateBits(bits);
                 }
+                // Part 13 Minimum2/Maximum2: Calculated is set unless the StartBound is the
+                // Minimum/Maximum, so keep it when the time based status makes the result Bad.
+                else if (!returnActualTime &&
+                    (statusCode.AggregateBits & AggregateBits.Calculated) != 0)
+                {
+                    value.StatusCode = value.StatusCode.SetAggregateBits(AggregateBits.Calculated);
+                }
             }
 
             if (returnActualTime)
