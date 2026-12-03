@@ -1473,7 +1473,10 @@ namespace Opc.Ua.Server
                 // good if the good count is greater than or equal to the configured threshold.
                 statusCode = statusCode.SetCodeBits(StatusCodes.Good);
             }
-            else if (badCount / totalCount * 100 >= Configuration.PercentDataBad)
+            // Part 13 4.2.1.2: if PercentDataGood = 100 - PercentDataBad only the result of the
+            // PercentDataGood calculation is used, so the Bad threshold is not applied.
+            else if (Configuration.PercentDataGood + Configuration.PercentDataBad != 100 &&
+                badCount / totalCount * 100 >= Configuration.PercentDataBad)
             {
                 // bad if the bad count is greater than or equal to the configured threshold.
                 statusCode = StatusCodes.Bad;
@@ -1532,12 +1535,16 @@ namespace Opc.Ua.Server
                     continue;
                 }
 
-                // Take into account the Uncertain status code
+                // Part 13 5.4.3.2.1: Uncertain regions are included with the Good regions if
+                // TreatUncertainAsBad is false and as Bad regions if it is true.
                 if (StatusCode.IsGood(region.StatusCode) ||
-                    (!Configuration.TreatUncertainAsBad &&
-                        StatusCode.IsUncertain(region.StatusCode)))
+                    !Configuration.TreatUncertainAsBad)
                 {
                     goodDuration += region.Duration;
+                }
+                else
+                {
+                    badDuration += region.Duration;
                 }
             }
 
@@ -1547,7 +1554,10 @@ namespace Opc.Ua.Server
                 // good if the good duration is greater than or equal to the configured threshold.
                 statusCode = statusCode.SetCodeBits(StatusCodes.Good);
             }
-            else if (badDuration / totalDuration * 100 >= Configuration.PercentDataBad)
+            // Part 13 4.2.1.2: if PercentDataGood = 100 - PercentDataBad only the result of the
+            // PercentDataGood calculation is used, so the Bad threshold is not applied.
+            else if (Configuration.PercentDataGood + Configuration.PercentDataBad != 100 &&
+                badDuration / totalDuration * 100 >= Configuration.PercentDataBad)
             {
                 // bad if the bad duration is greater than or equal to the configured threshold.
                 statusCode = StatusCodes.Bad;

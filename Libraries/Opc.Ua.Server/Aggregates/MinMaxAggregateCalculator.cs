@@ -467,6 +467,21 @@ namespace Opc.Ua.Server
             if (StatusCode.IsBad(value.StatusCode))
             {
                 value.WrappedValue = Variant.Null;
+
+                // Part 13 Table 67: Range2 is Bad_NoData if Minimum2 or Maximum2 are Bad,
+                // and the Calculated bit is always set.
+                if (valueType == 3)
+                {
+                    AggregateBits bits = AggregateBits.Calculated;
+
+                    if (slice.Partial)
+                    {
+                        bits |= AggregateBits.Partial;
+                    }
+
+                    value.StatusCode = StatusCodes.BadNoData;
+                    value.StatusCode = value.StatusCode.SetAggregateBits(bits);
+                }
             }
 
             if (returnActualTime)
