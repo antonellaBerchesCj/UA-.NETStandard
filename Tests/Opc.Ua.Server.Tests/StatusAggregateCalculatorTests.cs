@@ -620,6 +620,40 @@ namespace Opc.Ua.Server.Tests
         }
 
         /// <summary>
+        /// Part 13 5.4.3.36 and 5.4.2.3 Table 50: WorstQuality2 is the worst status of the raw values and of
+        /// the simple start bound, for all DataTypes. The start bound of a String node is built from the
+        /// statuses only: between two Good values it is Good (never Bad_TypeMismatch), and on a node with
+        /// Stepped = False it is Uncertain when the value after it is Bad (Part 13 3.1.9).
+        /// </summary>
+        [TestCase(false, 15, StatusCodes.Good)]
+        [TestCase(true, 15, StatusCodes.Good)]
+        [TestCase(false, 20, StatusCodes.Good)]
+        [TestCase(false, 32, StatusCodes.UncertainDataSubNormal)]
+        [TestCase(true, 32, StatusCodes.Good)]
+        [TestCase(false, 35, StatusCodes.Bad)]
+        [TestCase(true, 35, StatusCodes.Bad)]
+        public void WorstQuality2StringDataUsesStatusOnly(bool stepped, int startSeconds, uint expected)
+        {
+            // intervals of 5 s for the start at 32 s (no raw value inside), 10 s otherwise.
+            int length = startSeconds == 32 ? 5 : 10;
+
+            List<DataValue> results = ComputeAll(
+                ObjectIds.AggregateFunction_WorstQuality2,
+                CreateStringHistory(),
+                s_noon.AddSeconds(startSeconds),
+                s_noon.AddSeconds(startSeconds + length),
+                length * 1000,
+                stepped);
+
+            Assert.That(results, Is.Not.Empty);
+            Assert.That(results[0].WrappedValue.TryGetValue(out StatusCode worst), Is.True);
+            Assert.That(worst.CodeBits, Is.EqualTo(expected));
+            Assert.That(StatusCode.IsGood(results[0].StatusCode), Is.True);
+            Assert.That(results[0].StatusCode.AggregateBits & AggregateBits.Calculated,
+                Is.EqualTo(AggregateBits.Calculated));
+        }
+
+        /// <summary>
         /// Part 13 Annex A (AggregateExamples.csv), Historian1: Stepped = False, TreatUncertainAsBad = False,
         /// ProcessingInterval = 16000. The Uncertain time in the interval at 12:01:04 is neither Good nor Bad.
         /// </summary>

@@ -59,14 +59,16 @@ namespace Opc.Ua.Server
         {
             SetPartialBit = true;
 
-            // DurationGood, DurationBad, PercentGood and PercentBad are defined by the StatusCode
-            // of the data points only and are valid for all DataTypes (Part 13 5.4.2.3 Table 50).
+            // DurationGood, DurationBad, PercentGood, PercentBad and WorstQuality2 are defined by the
+            // StatusCode of the data points and of the simple bound only, and are valid for all
+            // DataTypes (Part 13 5.4.2.3 Table 50). WorstQuality uses no bound.
             if (aggregateId.Identifier is uint id)
             {
                 StatusOnly = id is Objects.AggregateFunction_DurationGood
                     or Objects.AggregateFunction_DurationBad
                     or Objects.AggregateFunction_PercentGood
-                    or Objects.AggregateFunction_PercentBad;
+                    or Objects.AggregateFunction_PercentBad
+                    or Objects.AggregateFunction_WorstQuality2;
             }
         }
 

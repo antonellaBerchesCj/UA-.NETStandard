@@ -355,7 +355,8 @@ namespace Opc.Ua.Server
 
         /// <summary>
         /// True if the aggregate depends only on the StatusCode of the data and never on its value
-        /// (Part 13 5.4.3.31 to 5.4.3.34: DurationGood, DurationBad, PercentGood, PercentBad).
+        /// (Part 13 5.4.3.31 to 5.4.3.34 and 5.4.3.36: DurationGood, DurationBad, PercentGood,
+        /// PercentBad, WorstQuality2).
         /// When set the regions and the simple bounds are built without converting the values to
         /// numbers, so the aggregate gives the same result for every DataType (Part 13 5.4.2.3 Table 50).
         /// </summary>
