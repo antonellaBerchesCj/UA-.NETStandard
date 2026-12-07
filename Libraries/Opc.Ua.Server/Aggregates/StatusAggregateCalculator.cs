@@ -58,6 +58,16 @@ namespace Opc.Ua.Server
             : base(aggregateId, startTime, endTime, processingInterval, stepped, configuration, telemetry)
         {
             SetPartialBit = true;
+
+            // DurationGood, DurationBad, PercentGood and PercentBad are defined by the StatusCode
+            // of the data points only and are valid for all DataTypes (Part 13 5.4.2.3 Table 50).
+            if (aggregateId.Identifier is uint id)
+            {
+                StatusOnly = id is Objects.AggregateFunction_DurationGood
+                    or Objects.AggregateFunction_DurationBad
+                    or Objects.AggregateFunction_PercentGood
+                    or Objects.AggregateFunction_PercentBad;
+            }
         }
 
         /// <summary>
@@ -123,9 +133,10 @@ namespace Opc.Ua.Server
                         duration += regions[ii].Duration;
                     }
                 }
-                else if (StatusCode.IsGood(regions[ii].StatusCode) ||
-                    (!Configuration.TreatUncertainAsBad &&
-                        StatusCode.IsUncertain(regions[ii].StatusCode)))
+                // a region is Good only if the data point that starts it is Good (Part 13 5.4.3.31).
+                // An Uncertain region is not Good time, whatever TreatUncertainAsBad is (Annex A:
+                // Historian1 and Historian5, TreatUncertainAsBad = False).
+                else if (StatusCode.IsGood(regions[ii].StatusCode))
                 {
                     duration += regions[ii].Duration;
                 }

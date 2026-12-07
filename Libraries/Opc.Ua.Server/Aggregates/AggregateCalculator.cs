@@ -354,6 +354,14 @@ namespace Opc.Ua.Server
         protected bool SetPartialBit { get; set; }
 
         /// <summary>
+        /// True if the aggregate depends only on the StatusCode of the data and never on its value
+        /// (Part 13 5.4.3.31 to 5.4.3.34: DurationGood, DurationBad, PercentGood, PercentBad).
+        /// When set the regions and the simple bounds are built without converting the values to
+        /// numbers, so the aggregate gives the same result for every DataType (Part 13 5.4.2.3 Table 50).
+        /// </summary>
+        protected bool StatusOnly { get; set; }
+
+        /// <summary>
         /// True if data is extrapolated after the end of data.
         /// </summary>
         protected bool UsingExtrapolation { get; set; }
@@ -1094,6 +1102,22 @@ namespace Opc.Ua.Server
                     // do sloped interpolation if two good bounds exist.
                     if (IsGood(endBound.Value))
                     {
+                        // only the status of the bound is used, so the values are not interpolated
+                        // (they may not be numeric). The status is the one sloped interpolation gives.
+                        if (StatusOnly)
+                        {
+                            DataValue bound = SteppedInterpolate(timestamp, startBound.Value);
+
+                            if (StatusCode.IsGood(bound.StatusCode) &&
+                                StatusCode.IsNotGood(endBound.Value.StatusCode))
+                            {
+                                bound.StatusCode = bound.StatusCode
+                                    .SetCodeBits(StatusCodes.UncertainDataSubNormal);
+                            }
+
+                            return bound;
+                        }
+
                         return SlopedInterpolate(timestamp, startBound.Value, endBound.Value);
                     }
                 }
@@ -1322,13 +1346,18 @@ namespace Opc.Ua.Server
                 // convert to doubles to facilitate numeric calculations.
                 if (StatusCode.IsNotBad(currentStatus))
                 {
-                    try
+                    // status only aggregates never use the value, so a value that is not
+                    // numeric (e.g. a String) keeps the status of its data point.
+                    if (!StatusOnly)
                     {
-                        currentValue = CastToDouble(values[ii]);
-                    }
-                    catch (Exception)
-                    {
-                        currentStatus = StatusCodes.BadTypeMismatch;
+                        try
+                        {
+                            currentValue = CastToDouble(values[ii]);
+                        }
+                        catch (Exception)
+                        {
+                            currentStatus = StatusCodes.BadTypeMismatch;
+                        }
                     }
                 }
                 else

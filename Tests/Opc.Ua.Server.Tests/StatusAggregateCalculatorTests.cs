@@ -467,5 +467,177 @@ namespace Opc.Ua.Server.Tests
             Assert.That(result.WrappedValue.TryGetValue(out double duration), Is.True);
             Assert.That(duration, Is.Zero);
         }
+
+        private static readonly DateTime s_noon = new(2011, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+
+        private static DataValue At(int seconds, Variant value, StatusCode status)
+        {
+            DateTime t = s_noon.AddSeconds(seconds);
+            return new DataValue(value, status, t, t);
+        }
+
+        /// <summary>
+        /// The raw data of the SampleServer HistorianString1/HistorianString2 nodes. One value ("123")
+        /// can be converted to a number, the others can not.
+        /// </summary>
+        private static List<DataValue> CreateStringHistory()
+        {
+            return
+            [
+                At(10, new Variant("abc"), StatusCodes.Good),
+                At(20, new Variant("sdfgd"), StatusCodes.Good),
+                At(30, new Variant("123"), StatusCodes.Good),
+                At(40, new Variant("sdfgh"), StatusCodes.Bad),
+                At(50, new Variant("eeee"), StatusCodes.Bad),
+                At(60, new Variant("rtrtttt"), StatusCodes.Bad),
+                At(70, new Variant("ewrwrwr"), StatusCodes.Good),
+                At(80, new Variant("qwerty"), StatusCodes.Good),
+                At(90, new Variant("ytrewq"), StatusCodes.Uncertain),
+                At(100, new Variant("aaaaaaa"), StatusCodes.Good),
+                At(110, new Variant("vvvvvvv"), StatusCodes.Bad)
+            ];
+        }
+
+        /// <summary>
+        /// The raw data of Historian1 in the Part 13 Annex A examples (AggregateExamples.csv).
+        /// </summary>
+        private static List<DataValue> CreateAnnexAHistorian1()
+        {
+            return
+            [
+                At(10, new Variant(10.0), StatusCodes.Good),
+                At(20, new Variant(20.0), StatusCodes.Good),
+                At(30, new Variant(30.0), StatusCodes.Good),
+                At(40, Variant.Null, StatusCodes.Bad),
+                At(50, new Variant(50.0), StatusCodes.Good),
+                At(60, new Variant(60.0), StatusCodes.Good),
+                At(70, new Variant(70.0), StatusCodes.Uncertain),
+                At(80, new Variant(80.0), StatusCodes.Good),
+                At(90, new Variant(90.0), StatusCodes.Good)
+            ];
+        }
+
+        private List<DataValue> ComputeAll(
+            NodeId aggregateId,
+            List<DataValue> values,
+            DateTime startTime,
+            DateTime endTime,
+            double processingInterval,
+            bool stepped)
+        {
+            IAggregateCalculator calculator = Aggregators.CreateStandardCalculator(
+                aggregateId, startTime, endTime, processingInterval, stepped, m_configuration, m_telemetry);
+
+            foreach (DataValue value in values)
+            {
+                Assert.That(calculator.QueueRawValue(value), Is.True);
+            }
+
+            var results = new List<DataValue>();
+            while (calculator.TryGetProcessedValue(true, out DataValue result))
+            {
+                results.Add(result);
+            }
+
+            return results;
+        }
+
+        private static void AssertValues(List<DataValue> results, double[] expected)
+        {
+            Assert.That(results, Has.Count.GreaterThanOrEqualTo(expected.Length));
+
+            for (int ii = 0; ii < expected.Length; ii++)
+            {
+                Assert.That(StatusCode.IsGood(results[ii].StatusCode), Is.True, $"status [{ii}]");
+                Assert.That(results[ii].StatusCode.AggregateBits & AggregateBits.Calculated,
+                    Is.EqualTo(AggregateBits.Calculated), $"Calculated bit [{ii}]");
+                Assert.That(results[ii].WrappedValue.TryGetValue(out double actual), Is.True, $"value [{ii}]");
+                Assert.That(actual, Is.EqualTo(expected[ii]).Within(0.001), $"value [{ii}]");
+            }
+        }
+
+        private static NodeId GetStatusAggregateId(string name)
+        {
+            return name switch
+            {
+                "DurationGood" => ObjectIds.AggregateFunction_DurationGood,
+                "DurationBad" => ObjectIds.AggregateFunction_DurationBad,
+                "PercentGood" => ObjectIds.AggregateFunction_PercentGood,
+                "PercentBad" => ObjectIds.AggregateFunction_PercentBad,
+                _ => throw new ArgumentOutOfRangeException(nameof(name))
+            };
+        }
+
+        /// <summary>
+        /// Part 13 5.4.2.3 Table 50: the aggregates are valid for all DataTypes. 5.4.3.31/5.4.3.32: the status of
+        /// a region is the status of the data point that starts it, so the String values are not looked at.
+        /// One interval of 238 s over the whole history: 60 s Good, 10 s Uncertain, 168 s Bad.
+        /// </summary>
+        [TestCase("DurationGood", false, 60000.0)]
+        [TestCase("DurationGood", true, 60000.0)]
+        [TestCase("DurationBad", false, 168000.0)]
+        [TestCase("DurationBad", true, 168000.0)]
+        [TestCase("PercentGood", false, 60000.0 / 238000.0 * 100)]
+        [TestCase("PercentGood", true, 60000.0 / 238000.0 * 100)]
+        [TestCase("PercentBad", false, 168000.0 / 238000.0 * 100)]
+        [TestCase("PercentBad", true, 168000.0 / 238000.0 * 100)]
+        public void StringDataUsesStatusOnlyOverWholeHistory(string aggregateName, bool stepped, double expected)
+        {
+            List<DataValue> results = ComputeAll(
+                GetStatusAggregateId(aggregateName),
+                CreateStringHistory(),
+                s_noon,
+                s_noon.AddSeconds(238),
+                238000,
+                stepped);
+
+            AssertValues(results, [expected]);
+        }
+
+        /// <summary>
+        /// One interval per raw value. The Good value "123" is treated like the other Good values and the
+        /// Uncertain value is neither Good nor Bad time (TreatUncertainAsBad = False).
+        /// </summary>
+        [TestCase("DurationGood", false)]
+        [TestCase("DurationGood", true)]
+        [TestCase("DurationBad", false)]
+        [TestCase("DurationBad", true)]
+        public void StringDataUsesStatusOnlyPerRawValue(string aggregateName, bool stepped)
+        {
+            double[] expected = aggregateName == "DurationGood"
+                ? [10000, 10000, 10000, 0, 0, 0, 10000, 10000, 0, 10000]
+                : [0, 0, 0, 10000, 10000, 10000, 0, 0, 0, 0];
+
+            List<DataValue> results = ComputeAll(
+                GetStatusAggregateId(aggregateName),
+                CreateStringHistory(),
+                s_noon.AddSeconds(10),
+                s_noon.AddSeconds(110),
+                10000,
+                stepped);
+
+            AssertValues(results, expected);
+        }
+
+        /// <summary>
+        /// Part 13 Annex A (AggregateExamples.csv), Historian1: Stepped = False, TreatUncertainAsBad = False,
+        /// ProcessingInterval = 16000. The Uncertain time in the interval at 12:01:04 is neither Good nor Bad.
+        /// </summary>
+        [TestCase("DurationGood", new double[] { 6000, 16000, 0, 14000, 0, 10001 })]
+        [TestCase("DurationBad", new double[] { 10000, 0, 8000, 2000, 0, 0 })]
+        [TestCase("PercentGood", new double[] { 37.5, 100, 0, 87.5, 0, 100 })]
+        [TestCase("PercentBad", new double[] { 62.5, 0, 50, 12.5, 0, 0 })]
+        public void AnnexAHistorian1(string aggregateName, double[] expected)
+        {
+            List<DataValue> results = ComputeAll(
+                GetStatusAggregateId(aggregateName),
+                CreateAnnexAHistorian1(),
+                s_noon,
+                s_noon.AddSeconds(100),
+                16000,
+                false);
+
+            AssertValues(results, expected);
+        }
     }
 }

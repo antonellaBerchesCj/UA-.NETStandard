@@ -167,7 +167,8 @@ namespace Opc.Ua.Server.Tests
             AssertSingleNumericResult(live, expected, expectedTimestamp, expectedBits);
         }
 
-        [TestCase("PercentGood", false, 50.0)]
+        // Uncertain time is never Good time (Part 13 5.4.3.31, Annex A Historian1/Historian5).
+        [TestCase("PercentGood", false, 25.0)]
         [TestCase("PercentBad", false, 50.0)]
         [TestCase("PercentGood", true, 25.0)]
         [TestCase("PercentBad", true, 75.0)]
